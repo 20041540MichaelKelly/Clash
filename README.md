@@ -169,6 +169,12 @@ Clash applies these ideas to every pair of open PRs, before merge, across
 Go, TypeScript and database migrations, with triage tuned so that people trust
 the grid.
 
+## Website
+
+The project page lives in [`site/`](site/): one static HTML file, no build step.
+On Cloudflare Pages, connect this repo and set the build output directory to
+`site` (leave the build command empty).
+
 ## Layout
 
 ```
