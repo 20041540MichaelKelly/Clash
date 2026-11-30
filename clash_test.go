@@ -1,0 +1,312 @@
+package clash
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// ---- judging rules ----
+
+func spec(inputs ...string) *ProbeSpec {
+	return &ProbeSpec{Key: "..F", Name: "F", Calls: inputs, Inputs: inputs}
+}
+
+// results builds the four-version result maps from per-input tuples.
+func results(rows [][4]string) (map[string]map[string][]string, map[string]map[string][]string) {
+	res := map[string]map[string][]string{"base": {}, "left": {}, "right": {}, "merge": {}}
+	for i, name := range []string{"base", "left", "right", "merge"} {
+		for _, r := range rows {
+			res[name]["F"] = append(res[name]["F"], r[i])
+		}
+	}
+	again := map[string]map[string][]string{"base": res["base"], "merge": res["merge"]}
+	return res, again
+}
+
+func judgeRows(rows ...[4]string) *BehaviorConflict {
+	in := make([]string, len(rows))
+	for i := range in {
+		in[i] = string(rune('a' + i))
+	}
+	res, again := results(rows)
+	return judge(spec(in...), res, again)
+}
+
+func TestJudgeKinds(t *testing.T) {
+	cases := []struct {
+		name string
+		rows [][4]string // base, left, right, merge
+		want string      // "" = no conflict
+	}{
+		{"clean one-sided change", [][4]string{{"1", "2", "1", "2"}}, ""},
+		{"clean both untouched", [][4]string{{"1", "1", "1", "1"}}, ""},
+		{"lost change", [][4]string{{"1", "2", "1", "1"}}, KindLost},
+		{"unexpected change", [][4]string{{"1", "1", "1", "5"}}, KindUnexpected},
+		{"interference", [][4]string{{"1", "1", "2", "3"}}, KindInterference},
+		{"duplicate: same change everywhere, applied twice", [][4]string{{"100", "90", "90", "81"}, {"5", "5", "5", "5"}}, KindDuplicate},
+		{"stacked: same effect only on some inputs", [][4]string{{"100", "90", "90", "81"}, {"100", "90", "100", "90"}}, KindStacked},
+		{"additive composition is fine", [][4]string{{"100", "90", "95", "85"}}, ""},
+		{"one side wins is fine", [][4]string{{"100", "90", "95", "90"}}, ""},
+		{"non-additive combination", [][4]string{{"100", "90", "95", "70"}}, KindCombined},
+		{"non-numeric combination", [][4]string{{`"a"`, `"b"`, `"c"`, `"d"`}}, KindCombined},
+		{"severity order: lost beats interference", [][4]string{{"1", "1", "2", "3"}, {"1", "2", "1", "1"}}, KindLost},
+	}
+	for _, c := range cases {
+		got := judgeRows(c.rows...)
+		switch {
+		case c.want == "" && got != nil:
+			t.Errorf("%s: want no conflict, got %s", c.name, got.Kind)
+		case c.want != "" && (got == nil || got.Kind != c.want):
+			t.Errorf("%s: want %s, got %+v", c.name, c.want, got)
+		}
+	}
+}
+
+func TestJudgeIgnoresNondeterministicOutputs(t *testing.T) {
+	res, again := results([][4]string{{"1", "2", "1", "1"}})
+	again["merge"] = map[string][]string{"F": {"7"}} // merge result changed between runs
+	if got := judge(spec("a"), res, again); got != nil {
+		t.Fatalf("flaky output must be ignored, got %+v", got)
+	}
+}
+
+func TestSeverity(t *testing.T) {
+	for _, k := range []string{KindDuplicate, KindLost, KindUnexpected} {
+		if !SevereKind(k) {
+			t.Errorf("%s should be severe", k)
+		}
+	}
+	for _, k := range []string{KindInterference, KindStacked, KindCombined} {
+		if SevereKind(k) {
+			t.Errorf("%s should need review, not block", k)
+		}
+	}
+}
+
+func TestInputScorePrefersSmallReadableInputs(t *testing.T) {
+	if inputScore(`"tea", 1, true, "IE"`) >= inputScore(`"tea", 3901, true, ""`) {
+		t.Fatal("small, non-empty inputs should rank first")
+	}
+}
+
+// ---- code analysis ----
+
+func writeModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	files["go.mod"] = "module example.com/m\n\ngo 1.22\n"
+	for name, body := range files {
+		p := filepath.Join(dir, name)
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestChangedIgnoresCommentsAndFindsEdits(t *testing.T) {
+	a, _ := ParseModule(writeModule(t, map[string]string{"a.go": "package m\n\n// Old doc.\nfunc F() int { return 1 }\nfunc G() int { return 2 }\n"}))
+	b, _ := ParseModule(writeModule(t, map[string]string{"a.go": "package m\n\n// New doc!\nfunc F() int { return 1 }\nfunc G() int { return 3 }\nfunc H() {}\n"}))
+	ch := Changed(a, b)
+	if ch["..F"] || !ch["..G"] || !ch["..H"] {
+		t.Fatalf("changed = %v; want G and H only", ch)
+	}
+}
+
+func TestReachesFollowsCallsAcrossPackages(t *testing.T) {
+	c, err := ParseModule(writeModule(t, map[string]string{
+		"a.go":      "package m\n\nimport \"example.com/m/util\"\n\nfunc Top() int { return mid() }\nfunc mid() int { return util.Leaf() }\nfunc Other() int { return 0 }\n",
+		"util/u.go": "package util\n\nfunc Leaf() int { return 1 }\n",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.Reaches(map[string]bool{"util.Leaf": true})
+	if !r["..Top"] || !r["..mid"] || r["..Other"] {
+		t.Fatalf("reaches = %v", r)
+	}
+}
+
+func TestReachesHandlesRecursion(t *testing.T) {
+	c, _ := ParseModule(writeModule(t, map[string]string{
+		"a.go": "package m\n\nfunc A(n int) int { if n == 0 { return leaf() }; return B(n-1) }\nfunc B(n int) int { return A(n) }\nfunc leaf() int { return 1 }\n",
+	}))
+	r := c.Reaches(map[string]bool{"..leaf": true})
+	if !r["..A"] || !r["..B"] {
+		t.Fatalf("mutual recursion lost: %v", r)
+	}
+}
+
+// ---- probes ----
+
+func TestProbesCompileAndRunWithStructsAndNamedTypes(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"a.go": `package m
+
+type Cents int
+type Line struct {
+	SKU string
+	Qty int
+}
+
+var prices = map[string]Cents{"tea": 350}
+
+func Price(l Line, rush bool) (Cents, error) {
+	if l.Qty < 0 {
+		panic("negative")
+	}
+	p := prices[l.SKU] * Cents(l.Qty)
+	if rush {
+		p += 500
+	}
+	return p, nil
+}
+`,
+		"a_test.go": "package m\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) { this does not compile }\n",
+	})
+	c, err := ParseModule(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := BuildProbe(c, "..Price", []string{dir}, 50)
+	if p == nil {
+		t.Fatal("Price should be probeable")
+	}
+	if !strings.Contains(strings.Join(p.Inputs, " "), `"tea"`) {
+		t.Error("inputs should reuse string literals from the package")
+	}
+	res, err := RunProbes(dir, []*ProbeSpec{p})
+	if err != nil {
+		t.Fatalf("probe run (with a broken test file set aside): %v", err)
+	}
+	sawPanic, sawValue := false, false
+	for _, out := range res["Price"] {
+		sawPanic = sawPanic || strings.HasPrefix(out, "panic:")
+		sawValue = sawValue || (strings.HasSuffix(out, " | nil") && out != "0 | nil")
+	}
+	if !sawValue || !sawPanic {
+		t.Fatalf("expected values and recovered panics, got %v", res["Price"][:5])
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a_test.go")); err != nil {
+		t.Fatal("original test file must be restored")
+	}
+}
+
+func TestUnprobeableFunctionsAreSkipped(t *testing.T) {
+	c, _ := ParseModule(writeModule(t, map[string]string{
+		"a.go": "package m\n\nfunc Ptr() *int { return nil }\nfunc NoResult(x int) {}\nfunc Ch(c chan int) int { return 0 }\nfunc Gen[T any](x T) T { return x }\n",
+	}))
+	for _, k := range []string{"..Ptr", "..NoResult", "..Ch", "..Gen"} {
+		if BuildProbe(c, k, nil, 10) != nil {
+			t.Errorf("%s should be skipped", k)
+		}
+	}
+}
+
+// ---- end to end on the demo repository ----
+
+func TestDemoRepository(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end")
+	}
+	repo := filepath.Join(t.TempDir(), "shop")
+	if out, err := exec.Command("go", "run", "./cmd/mkdemo", repo).CombinedOutput(); err != nil {
+		t.Fatalf("mkdemo: %v\n%s", err, out)
+	}
+	ws, err := NewWorkspace(Git{Dir: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	an := NewAnalyzer(ws, DefaultOptions())
+	want := []struct {
+		a, b   string
+		status Status
+		kind   string
+	}{
+		{"ana/member-discount", "ben/member-pricing", StatusBehavior, KindDuplicate},
+		{"cara/free-shipping", "dev/bulk-discount", StatusTest, ""},
+		{"eve/multi-currency", "finn/price-labels", StatusBuild, ""},
+		{"dev/bulk-discount", "eve/multi-currency", StatusText, ""},
+		{"ana/member-discount", "dev/bulk-discount", StatusDivergent, KindStacked},
+		{"ana/member-discount", "gil/country-case", StatusClean, ""},
+		{"cara/free-shipping", "gil/country-case", StatusClean, ""},
+		{"ana/member-discount", "finn/price-labels", StatusIndep, ""},
+	}
+	for _, w := range want {
+		r, err := an.AnalyzePair(w.a, w.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Status != w.status {
+			t.Errorf("%s × %s: status %s, want %s (%+v)", w.a, w.b, r.Status, w.status, r.Behavior)
+			continue
+		}
+		if w.kind != "" && (len(r.Behavior) == 0 || r.Behavior[0].Kind != w.kind) {
+			t.Errorf("%s × %s: kind %+v, want %s", w.a, w.b, r.Behavior, w.kind)
+		}
+		if w.status == StatusTest && (len(r.Tests) != 1 || r.Tests[0].Test != "TestFreeShippingThreshold") {
+			t.Errorf("test conflict should name TestFreeShippingThreshold, got %+v", r.Tests)
+		}
+	}
+	// The headline witness: a member buying one tea in Ireland.
+	r, _ := an.AnalyzePair("ana/member-discount", "ben/member-pricing")
+	w := r.Behavior[0].Witnesses[0]
+	if w.Input != `"tea", 1, true, "IE"` || w.Merge != "779" || w.Want != "810" {
+		t.Errorf("headline witness = %+v", w)
+	}
+}
+
+func TestFullStackDemoRepository(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end")
+	}
+	repo := filepath.Join(t.TempDir(), "club")
+	if out, err := exec.Command("go", "run", "./cmd/mkdemo", "-stack", "fullstack", repo).CombinedOutput(); err != nil {
+		t.Fatalf("mkdemo: %v\n%s", err, out)
+	}
+	ws, err := NewWorkspace(Git{Dir: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	an := NewAnalyzer(ws, DefaultOptions())
+	want := []struct {
+		a, b   string
+		status Status
+		detail string // substring that must appear in the findings
+	}{
+		{"ana/member-discount", "ben/member-quote", StatusBehavior, "duplicate"},
+		{"cara/winter-hours", "dev/floodlights", StatusTest, "last slot of the day is floodlit"},
+		{"dev/floodlights", "eve/rename-is-open", StatusBuild, "does not provide an export named 'isOpen'"},
+		{"eve/rename-is-open", "finn/availability-api", StatusBuild, "availability.ts"},
+		{"gil/member-phone", "hana/sms-reminders", StatusSchema, "duplicate column name: phone"},
+		{"gil/member-phone", "hana/sms-reminders", StatusSchema, "defines field \"phone\" twice"},
+		{"ivan/full-name", "jo/member-search", StatusSchema, "no such column"},
+		{"ivan/full-name", "jo/member-search", StatusSchema, "src/lib/search.ts uses Member.name"},
+		{"cara/winter-hours", "eve/rename-is-open", StatusClean, ""}, // a pure rename is not a conflict
+		{"cara/winter-hours", "finn/availability-api", StatusDivergent, "openHours"},
+		{"gil/member-phone", "ivan/full-name", StatusIndep, ""},
+		{"ana/member-discount", "gil/member-phone", StatusIndep, ""},
+	}
+	for _, w := range want {
+		r, err := an.AnalyzePair(w.a, w.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sb strings.Builder
+		run := &Run{Branches: []string{w.a, w.b}, Pairs: []*PairReport{r}}
+		run.WriteText(&sb)
+		if r.Status != w.status {
+			t.Errorf("%s × %s: status %s, want %s\n%s", w.a, w.b, r.Status, w.status, sb.String())
+			continue
+		}
+		if w.detail != "" && !strings.Contains(sb.String(), w.detail) {
+			t.Errorf("%s × %s: report lacks %q\n%s", w.a, w.b, w.detail, sb.String())
+		}
+	}
+}

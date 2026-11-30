@@ -1,0 +1,190 @@
+# Clash
+
+[![ci](https://github.com/20041540MichaelKelly/clash/actions/workflows/ci.yml/badge.svg)](https://github.com/20041540MichaelKelly/clash/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**Your PR is green. Theirs is green. Merged together, they're broken.**
+
+CI tests each pull request against `main`, never against the *other* open pull
+requests. So two changes that each pass review can merge without a single git
+conflict and still break the build, fail a test, break a database migration,
+or quietly charge customers twice. Today you find out after the second merge.
+
+Clash merges every pair of open branches **in memory** and tells you, before
+anyone clicks merge.
+
+| Layer | What it catches | Go | TypeScript / Node / Next.js | SQL / Prisma |
+|---|---|---|---|---|
+| ✖ text | git can't merge the files | ✓ | ✓ | ✓ |
+| ✖ build | each side compiles, the merge doesn't (rename + new caller) | `go build` + test compile | imports every module (missing exports, broken imports) | — |
+| ✖ database | migrations or schema break only when combined | — | — | migrations replayed in SQLite, both deploy orders, schema.prisma drift, code using removed fields |
+| ✖ tests | a test passes on its own branch, fails after merge | `go test -json` | `node --test` (TAP) | — |
+| ✖ behaviour | no test notices, but the merge breaks one side's change | generated probe tests | generated probes run in Node | — |
+| ⚠ review | both changes interact in a way a human should confirm | ✓ | ✓ | order-dependent or divergent schema |
+
+## Install
+
+```bash
+go install github.com/20041540MichaelKelly/clash/cmd/clash@latest
+```
+
+Requires Go 1.22+, git 2.38+ and, for TypeScript and database checks, Node 22+.
+
+## Two demos
+
+Saved output is in [`examples/`](examples/).
+
+```bash
+go build -o clash ./cmd/clash
+
+# 1. Go checkout service, 7 open PRs (21 pairs, ~45 s)
+go run ./cmd/mkdemo /tmp/shop
+./clash -repo /tmp/shop -all
+
+# 2. Next.js + TypeScript + Prisma court-booking app, 10 open PRs (45 pairs, ~25 s)
+go run ./cmd/mkdemo -stack fullstack /tmp/club
+./clash -repo /tmp/club -all
+
+# The comment Clash would post on one PR
+./clash -repo /tmp/club -all -focus jo/member-search -format markdown
+```
+
+Every branch in both demos passes its own tests. Full-stack results:
+
+```
+                      [1]         [2]         [3]         [4]         [5]         [6]         [7]         [8]         [9]         [10]
+[1] member-discount   —           ✖ behaviour · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep
+[2] member-quote      ✖ behaviour —           · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep
+[3] winter-hours      · indep     · indep     —           ✖ tests     ✓ clean     ⚠ review    · indep     · indep     · indep     · indep
+[4] floodlights       · indep     · indep     ✖ tests     —           ✖ build     · indep     · indep     · indep     · indep     · indep
+[5] rename-is-open    · indep     · indep     ✓ clean     ✖ build     —           ✖ build     · indep     · indep     · indep     · indep
+[6] availability-api  · indep     · indep     ⚠ review    · indep     ✖ build     —           · indep     · indep     · indep     · indep
+[7] member-phone      · indep     · indep     · indep     · indep     · indep     · indep     —           ✖ database  · indep     · indep
+[8] sms-reminders     · indep     · indep     · indep     · indep     · indep     · indep     ✖ database  —           · indep     · indep
+[9] full-name         · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep     —           ✖ database
+[10] member-search    · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep     ✖ database  —
+```
+
+What it found:
+
+- **TypeScript, duplicate work.** Ana and Ben both did CLUB-12 ("members pay
+  20% less"), one in `bookingPrice` and one in `quote`. Merged:
+  `quote("indoor", 1, true)` shows **€12.80 instead of €16.00**.
+- **Module break.** Eve renames `isOpen` to `isOpenAt`. Dev and Finn add new
+  files importing `isOpen`. Each compiles alone; merged:
+  `does not provide an export named 'isOpen'`.
+- **Test break.** Dev's test "last slot of the day is floodlit" passes on Dev's
+  branch and fails once Cara's winter hours (close at 21:00) land:
+  *expected true, got false*.
+- **Prisma, duplicate column.** Gil and Hana both add `Member.phone`. git merges
+  `schema.prisma` cleanly, so the field is now defined twice and Hana's
+  migration fails with `duplicate column name: phone`.
+- **Prisma, rename vs. new query.** Ivan renames `Member.name` to `fullName`. Jo
+  adds a search on `name` with an index migration. Merged, Jo's migration
+  fails (`no such column`) and `src/lib/search.ts uses Member.name`, which no
+  longer exists.
+- **Review.** Cara's earlier closing time changes the result of Finn's new
+  `openHours()` (it now ends at 20). Clash flags it rather than calling it a
+  bug.
+- **Correctly quiet.** Cara × Eve touch the same function, but Eve's change is a
+  pure rename. Clash detects the rename, calls the old name on older versions,
+  and marks the pair ✓.
+
+## How the behaviour check works
+
+1. **Where can they meet?** Clash parses each version (Go via `go/ast`;
+   TypeScript/JavaScript with a built-in parser that follows imports,
+   re-exports, barrels, default and namespace imports, and `@/` aliases). It
+   diffs declarations (comments and formatting ignored) and keeps only
+   functions that reach a change from *both* branches.
+2. **Probe.** For each candidate it generates ~200 inputs from the parameter
+   types (Go types; TS unions like `'indoor' | 'outdoor'`, interfaces, arrays,
+   optional fields), seeded with literals from the code. It runs the identical
+   calls on **main, left, right and the merge**. Go uses a throwaway test file.
+   TS/JS uses a Node runner with built-in type stripping (async results are
+   awaited, outputs serialised with sorted keys, throws recorded). Outputs
+   that differ between two runs are discarded.
+3. **Judge** each input with the semantic merge rule of Horwitz, Prins & Reps
+   (1989): keep whatever one branch changed, keep main where neither did.
+   - **duplicate** (both made the same change; merge applies it twice),
+     **lost** (a branch's change vanishes), **unexpected**: breakages
+   - **interference** (one branch alters the other's new code), **stacked**,
+     **combined**: needs review
+   - Independent compositions are ignored: one result takes precedence, or
+     the effects simply add up.
+
+## How the database check works
+
+For each migrations folder (Prisma `prisma/migrations/*/migration.sql`, or
+plain `migrations/*.sql` / `*.up.sql`) that **both** branches add to:
+
+- replay main, each branch, and the merge (file order) in a scratch SQLite
+  database (`node:sqlite`, no install)
+- also replay **left-then-right** and **right-then-left**, the two orders
+  production can actually see, and flag orders that fail or produce different
+  schemas
+- apply the same three-way rule to every table, column, index and foreign key
+- for Prisma: the merged `schema.prisma` must be valid (no duplicated fields),
+  match the migrated database, and not be queried (`prisma.member.findMany({
+  where: { name … } })`) on fields that another branch removed
+
+## Using it on a team
+
+- **GitHub Action** (`action.yml`): on each PR, pairs it with every other open
+  PR and posts or updates one comment. Set `fail-on-conflict` to block merges
+  on definite breakages; review findings never block.
+- **Release sweep:** `clash -all` before cutting a release shows which PRs can go
+  in any order.
+- **Nightly:** run on a schedule and post the grid to Slack.
+- PR mode (`-focus`) checks one PR against N others (N merges), so it stays fast
+  in CI. `-all` is N×(N−1)/2 merges.
+
+## Limits (prototype)
+
+- **TypeScript:** no type-checker. The build layer catches modules that fail to
+  load (missing exports, syntax errors), not type errors. `.tsx`/`.jsx` React
+  components are parsed for the call graph but not rendered or probed. Logic in
+  hooks and utils is. Tests run with `node --test`; Jest/Vitest suites are
+  not run yet. Only exported, non-generic functions with typeable parameters
+  are probed.
+- **SQL:** replayed in SQLite. Postgres migrations work when SQLite can run
+  them; `CREATE TYPE`, foreign-key `ADD CONSTRAINT` and extensions are skipped
+  with a note. MySQL-specific syntax is not supported. A production version
+  would replay in a disposable Postgres/MySQL container.
+- **Go:** methods, pointers, interfaces and generics are not probed.
+- Generated inputs give evidence, not proof: every reported witness is real,
+  but silence is not a guarantee.
+- Side effects (network, files, global state) are not modelled.
+
+## Prior work
+
+- **SAM / SMAT** (Da Silva, Borba et al.; arXiv 2310.02395, 2507.06762): test
+  generation for semantic merge conflicts in Java, as research tools run on
+  one merge scenario at a time.
+- **Horwitz–Prins–Reps** (TOPLAS 1989): the definition of a semantically
+  correct merge.
+- **Merge queues** (GitHub, Mergify, Bors): test the next merge, one at a time,
+  after approval.
+
+Clash applies these ideas to every pair of open PRs, before merge, across
+Go, TypeScript and database migrations, with triage tuned so that people trust
+the grid.
+
+## Layout
+
+```
+git.go       in-memory merges (git merge-tree), checkouts via git archive
+gocode.go    Go declarations, call graph, rename detection, ParseRepo
+ts.go        TypeScript/JavaScript lexer, declarations, imports, references
+tsprobe.go   TS input generation from parameter types; Node probe runner
+node.go      Node helpers: resolver hook, probe runner, load check, TAP tests, SQLite runner
+probe.go     Go input generation and probe tests
+sql.go       migration discovery, replay, three-way schema judge, Prisma checks
+analyze.go   per-pair pipeline (text → build → database → tests → behaviour)
+report.go    grid, details, markdown PR comment
+action.yml   GitHub Action
+cmd/clash    CLI          cmd/mkdemo   both demo repositories
+```
+
+## License
+
+[MIT](LICENSE) © Michael Kelly. Contributions welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).

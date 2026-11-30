@@ -1,0 +1,5 @@
+/bin/
+/clash
+*.test
+.clash/
+.clash-probe-out

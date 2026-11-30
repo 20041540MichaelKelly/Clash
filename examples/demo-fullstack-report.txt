@@ -1,0 +1,65 @@
+clash: 10 branches, 45 pairs merged in memory
+
+                      [1]         [2]         [3]         [4]         [5]         [6]         [7]         [8]         [9]         [10]        
+[1] member-discount   —           ✖ behaviour · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep     
+[2] member-quote      ✖ behaviour —           · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep     
+[3] winter-hours      · indep     · indep     —           ✖ tests     ✓ clean     ⚠ review    · indep     · indep     · indep     · indep     
+[4] floodlights       · indep     · indep     ✖ tests     —           ✖ build     · indep     · indep     · indep     · indep     · indep     
+[5] rename-is-open    · indep     · indep     ✓ clean     ✖ build     —           ✖ build     · indep     · indep     · indep     · indep     
+[6] availability-api  · indep     · indep     ⚠ review    · indep     ✖ build     —           · indep     · indep     · indep     · indep     
+[7] member-phone      · indep     · indep     · indep     · indep     · indep     · indep     —           ✖ database  · indep     · indep     
+[8] sms-reminders     · indep     · indep     · indep     · indep     · indep     · indep     ✖ database  —           · indep     · indep     
+[9] full-name         · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep     —           ✖ database  
+[10] member-search    · indep     · indep     · indep     · indep     · indep     · indep     · indep     · indep     ✖ database  —           
+
+✖ = breaks when both merge   ⚠ = changes interact, a human should confirm   ✓ = interacting, verified safe   · = never meet
+
+────────────────────────────────────────────────────────────────────────
+dev/floodlights  ×  eve/rename-is-open   [build-conflict]
+  "Floodlit evening slots"  ×  "Rename isOpen → isOpenAt"
+  Each branch compiles alone; the merge does not:
+    src/lib/floodlights.ts: The requested module './slots.ts' does not provide an export named 'isOpen'
+
+────────────────────────────────────────────────────────────────────────
+eve/rename-is-open  ×  finn/availability-api   [build-conflict]
+  "Rename isOpen → isOpenAt"  ×  "Availability endpoint helper"
+  Each branch compiles alone; the merge does not:
+    src/lib/availability.ts: The requested module './slots.ts' does not provide an export named 'isOpen'
+
+────────────────────────────────────────────────────────────────────────
+gil/member-phone  ×  hana/sms-reminders   [migration-conflict]
+  "Store member phone numbers"  ×  "SMS booking reminders"
+  • [BREAKS: migration-fails] after merging, migration 20261121110000_sms_reminders (from sms-reminders) fails: duplicate column name: phone
+      at: ALTER TABLE "Member" ADD COLUMN "phone" TEXT
+  • [BREAKS: prisma-invalid] merged prisma/schema.prisma defines field "phone" twice in model Member; `prisma generate` and `prisma migrate` will refuse it
+
+────────────────────────────────────────────────────────────────────────
+ivan/full-name  ×  jo/member-search   [migration-conflict]
+  "Rename Member.name → fullName"  ×  "Search members by name"
+  • [BREAKS: migration-fails] after merging, migration 20261123130000_member_name_index (from member-search) fails: no such column: "name" - should this be a string literal in single-quotes?
+      at: CREATE INDEX "Member_name_idx" ON "Member"("name")
+  • [BREAKS: prisma-field-removed] src/lib/search.ts uses Member.name, which full-name removes or renames; this compiles on each branch but not after the merge
+
+────────────────────────────────────────────────────────────────────────
+cara/winter-hours  ×  dev/floodlights   [test-conflict]
+  "Winter hours: close at 21:00"  ×  "Floodlit evening slots"
+  • test last slot of the day is floodlit (from right branch) passes on its branch, FAILS after merge
+      Expected values to be strictly equal (expected true, got false)
+  • [REVIEW: interference] src/lib/floodlights.ts › isFloodlit: the left branch changes what the right branch's new code does, in cases the right branch relies on (1 of 200 generated inputs)
+      (21)  main=<absent>  left=<absent>  right=true  → merged=false  expected=true
+
+────────────────────────────────────────────────────────────────────────
+ana/member-discount  ×  ben/member-quote   [behavior-conflict]
+  "Members pay 20% less (CLUB-12)"  ×  "Show member price on the booking page (CLUB-12)"
+  • [BREAKS: duplicate] src/lib/pricing.ts › quote: both branches implement the same behaviour change; merged, it is applied twice (96 of 200 generated inputs)
+      ("indoor",0.5,true)  main="€10.00"  left="€8.00"  right="€8.00"  → merged="€6.40"  expected="€8.00"
+      ("indoor",1,true)  main="€20.00"  left="€16.00"  right="€16.00"  → merged="€12.80"  expected="€16.00"
+      ("outdoor",0.5,true)  main="€6.00"  left="€4.80"  right="€4.80"  → merged="€3.84"  expected="€4.80"
+
+────────────────────────────────────────────────────────────────────────
+cara/winter-hours  ×  finn/availability-api   [needs-review]
+  "Winter hours: close at 21:00"  ×  "Availability endpoint helper"
+  • [REVIEW: interference] src/lib/availability.ts › openHours: the left branch changes what the right branch's new code does, in cases the right branch relies on (1 of 1 generated inputs)
+      ()  main=<absent>  left=<absent>  right=[7,8,9,10,11,12,13,14,15,16,17,18,19,20,21]  → merged=[7,8,9,10,11,12,13,14,15,16,17,18,19,20]  expected=[7,8,9,10,11,12,13,14,15,16,17,18,19,20,21]
+
+38 of 45 pairs can merge in any order.

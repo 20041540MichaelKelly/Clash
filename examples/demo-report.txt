@@ -1,0 +1,62 @@
+clash: 7 branches, 21 pairs merged in memory
+
+                     [1]         [2]         [3]         [4]         [5]         [6]         [7]         
+[1] member-discount  —           ✖ behaviour ✓ clean     ⚠ review    ✓ clean     · indep     ✓ clean     
+[2] member-pricing   ✖ behaviour —           ✓ clean     ⚠ review    ✓ clean     · indep     ✓ clean     
+[3] free-shipping    ✓ clean     ✓ clean     —           ✖ tests     ✓ clean     · indep     ✓ clean     
+[4] bulk-discount    ⚠ review    ⚠ review    ✖ tests     —           ✖ text      · indep     ✓ clean     
+[5] multi-currency   ✓ clean     ✓ clean     ✓ clean     ✖ text      —           ✖ build     ✓ clean     
+[6] price-labels     · indep     · indep     · indep     · indep     ✖ build     —           · indep     
+[7] country-case     ✓ clean     ✓ clean     ✓ clean     ✓ clean     ✓ clean     · indep     —           
+
+✖ = breaks when both merge   ⚠ = changes interact, a human should confirm   ✓ = interacting, verified safe   · = never meet
+
+────────────────────────────────────────────────────────────────────────
+dev/bulk-discount  ×  eve/multi-currency   [text-conflict]
+  "10% bulk discount on 10+ units"  ×  "UnitPrice takes a currency (EUR, GBP)"
+  git cannot merge: prices.go
+
+────────────────────────────────────────────────────────────────────────
+eve/multi-currency  ×  finn/price-labels   [build-conflict]
+  "UnitPrice takes a currency (EUR, GBP)"  ×  "Price labels for the shop front"
+  Each branch compiles alone; the merge does not:
+    # example.com/shop [example.com/shop.test]
+    ./labels.go:7:62: not enough arguments in call to UnitPrice
+    	have (string)
+    	want (string, string)
+
+────────────────────────────────────────────────────────────────────────
+cara/free-shipping  ×  dev/bulk-discount   [test-conflict]
+  "Free shipping on orders of €50 or more"  ×  "10% bulk discount on 10+ units"
+  • test TestFreeShippingThreshold (from left branch) passes on its branch, FAILS after merge
+      shipping_test.go:8: Total(tea×15) = 5220, want 5250 (free shipping)
+
+────────────────────────────────────────────────────────────────────────
+ana/member-discount  ×  ben/member-pricing   [behavior-conflict]
+  "Members get 10% off (ticket SHOP-42)"  ×  "Member pricing in the price layer (SHOP-42)"
+  • [BREAKS: duplicate] Total: both branches implement the same behaviour change; merged, it is applied twice (49 of 200 generated inputs)
+      ("tea", 1, true, "IE")  main=845  left=810  right=810  → merged=779  expected=810
+      ("mug", 1, true, "kettle")  main=2195  left=2075  right=2075  → merged=1967  expected=2075
+      ("kettle", 10, true, "IE")  main=49495  left=44595  right=44595  → merged=40185  expected=44595
+
+────────────────────────────────────────────────────────────────────────
+ana/member-discount  ×  dev/bulk-discount   [needs-review]
+  "Members get 10% off (ticket SHOP-42)"  ×  "10% bulk discount on 10+ units"
+  • [REVIEW: stacked] Total: both branches change these cases the same way and the merge compounds the two (e.g. stacked discounts); decide whether that is intended (46 of 200 generated inputs)
+      ("kettle", 10, true, "IE")  main=49495  left=44595  right=44595  → merged=40185
+      ("teapot", 11, true, "IE")  main=43395  left=39105  right=39105  → merged=35244
+      ("mug", 10, true, "ünïcødé")  main=12995  left=11795  right=11795  → merged=10715
+
+────────────────────────────────────────────────────────────────────────
+ben/member-pricing  ×  dev/bulk-discount   [needs-review]
+  "Member pricing in the price layer (SHOP-42)"  ×  "10% bulk discount on 10+ units"
+  • [REVIEW: interference] MemberLineTotal: the right branch changes what the left branch's new code does, in cases the left branch relies on (79 of 200 generated inputs)
+      ("teapot", 11, false)  main=<absent>  left=42900  right=<absent>  → merged=38610  expected=42900
+      ("tea", 101, false)  main=<absent>  left=35350  right=<absent>  → merged=31815  expected=35350
+      ("teapot", 101, true)  main=<absent>  left=354510  right=<absent>  → merged=319059  expected=354510
+  • [REVIEW: stacked] Total: both branches change these cases the same way and the merge compounds the two (e.g. stacked discounts); decide whether that is intended (46 of 200 generated inputs)
+      ("kettle", 10, true, "IE")  main=49495  left=44595  right=44595  → merged=40185
+      ("teapot", 11, true, "IE")  main=43395  left=39105  right=39105  → merged=35244
+      ("mug", 10, true, "ünïcødé")  main=12995  left=11795  right=11795  → merged=10715
+
+15 of 21 pairs can merge in any order.

@@ -1,0 +1,370 @@
+{
+  "branches": [
+    "ana/member-discount",
+    "ben/member-pricing",
+    "cara/free-shipping",
+    "dev/bulk-discount",
+    "eve/multi-currency",
+    "finn/price-labels",
+    "gil/country-case"
+  ],
+  "pairs": [
+    {
+      "left": "ana/member-discount",
+      "right": "ben/member-pricing",
+      "leftTitle": "Members get 10% off (ticket SHOP-42)",
+      "rightTitle": "Member pricing in the price layer (SHOP-42)",
+      "status": "behavior-conflict",
+      "behaviorConflicts": [
+        {
+          "function": "..Total",
+          "kind": "duplicate",
+          "explain": "both branches implement the same behaviour change; merged, it is applied twice",
+          "failingInputs": 49,
+          "totalInputs": 200,
+          "witnesses": [
+            {
+              "input": "\"tea\", 1, true, \"IE\"",
+              "base": "845",
+              "left": "810",
+              "right": "810",
+              "merge": "779",
+              "want": "810"
+            },
+            {
+              "input": "\"mug\", 1, true, \"kettle\"",
+              "base": "2195",
+              "left": "2075",
+              "right": "2075",
+              "merge": "1967",
+              "want": "2075"
+            },
+            {
+              "input": "\"kettle\", 10, true, \"IE\"",
+              "base": "49495",
+              "left": "44595",
+              "right": "44595",
+              "merge": "40185",
+              "want": "44595"
+            }
+          ]
+        }
+      ],
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "ana/member-discount",
+      "right": "cara/free-shipping",
+      "leftTitle": "Members get 10% off (ticket SHOP-42)",
+      "rightTitle": "Free shipping on orders of €50 or more",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "ana/member-discount",
+      "right": "dev/bulk-discount",
+      "leftTitle": "Members get 10% off (ticket SHOP-42)",
+      "rightTitle": "10% bulk discount on 10+ units",
+      "status": "needs-review",
+      "behaviorConflicts": [
+        {
+          "function": "..Total",
+          "kind": "stacked",
+          "explain": "both branches change these cases the same way and the merge compounds the two (e.g. stacked discounts); decide whether that is intended",
+          "failingInputs": 46,
+          "totalInputs": 200,
+          "witnesses": [
+            {
+              "input": "\"kettle\", 10, true, \"IE\"",
+              "base": "49495",
+              "left": "44595",
+              "right": "44595",
+              "merge": "40185"
+            },
+            {
+              "input": "\"teapot\", 11, true, \"IE\"",
+              "base": "43395",
+              "left": "39105",
+              "right": "39105",
+              "merge": "35244"
+            },
+            {
+              "input": "\"mug\", 10, true, \"ünïcødé\"",
+              "base": "12995",
+              "left": "11795",
+              "right": "11795",
+              "merge": "10715"
+            }
+          ]
+        }
+      ],
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "ana/member-discount",
+      "right": "eve/multi-currency",
+      "leftTitle": "Members get 10% off (ticket SHOP-42)",
+      "rightTitle": "UnitPrice takes a currency (EUR, GBP)",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "ana/member-discount",
+      "right": "finn/price-labels",
+      "leftTitle": "Members get 10% off (ticket SHOP-42)",
+      "rightTitle": "Price labels for the shop front",
+      "status": "independent",
+      "probedFunctions": 0
+    },
+    {
+      "left": "ana/member-discount",
+      "right": "gil/country-case",
+      "leftTitle": "Members get 10% off (ticket SHOP-42)",
+      "rightTitle": "Accept lowercase country codes",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "ben/member-pricing",
+      "right": "cara/free-shipping",
+      "leftTitle": "Member pricing in the price layer (SHOP-42)",
+      "rightTitle": "Free shipping on orders of €50 or more",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "ben/member-pricing",
+      "right": "dev/bulk-discount",
+      "leftTitle": "Member pricing in the price layer (SHOP-42)",
+      "rightTitle": "10% bulk discount on 10+ units",
+      "status": "needs-review",
+      "behaviorConflicts": [
+        {
+          "function": "..MemberLineTotal",
+          "kind": "interference",
+          "explain": "the right branch changes what the left branch's new code does, in cases the left branch relies on",
+          "failingInputs": 79,
+          "totalInputs": 200,
+          "witnesses": [
+            {
+              "input": "\"teapot\", 11, false",
+              "base": "\u003cabsent\u003e",
+              "left": "42900",
+              "right": "\u003cabsent\u003e",
+              "merge": "38610",
+              "want": "42900"
+            },
+            {
+              "input": "\"tea\", 101, false",
+              "base": "\u003cabsent\u003e",
+              "left": "35350",
+              "right": "\u003cabsent\u003e",
+              "merge": "31815",
+              "want": "35350"
+            },
+            {
+              "input": "\"teapot\", 101, true",
+              "base": "\u003cabsent\u003e",
+              "left": "354510",
+              "right": "\u003cabsent\u003e",
+              "merge": "319059",
+              "want": "354510"
+            }
+          ]
+        },
+        {
+          "function": "..Total",
+          "kind": "stacked",
+          "explain": "both branches change these cases the same way and the merge compounds the two (e.g. stacked discounts); decide whether that is intended",
+          "failingInputs": 46,
+          "totalInputs": 200,
+          "witnesses": [
+            {
+              "input": "\"kettle\", 10, true, \"IE\"",
+              "base": "49495",
+              "left": "44595",
+              "right": "44595",
+              "merge": "40185"
+            },
+            {
+              "input": "\"teapot\", 11, true, \"IE\"",
+              "base": "43395",
+              "left": "39105",
+              "right": "39105",
+              "merge": "35244"
+            },
+            {
+              "input": "\"mug\", 10, true, \"ünïcødé\"",
+              "base": "12995",
+              "left": "11795",
+              "right": "11795",
+              "merge": "10715"
+            }
+          ]
+        }
+      ],
+      "interactingSymbols": [
+        "..MemberLineTotal",
+        "..Total"
+      ],
+      "probedFunctions": 2
+    },
+    {
+      "left": "ben/member-pricing",
+      "right": "eve/multi-currency",
+      "leftTitle": "Member pricing in the price layer (SHOP-42)",
+      "rightTitle": "UnitPrice takes a currency (EUR, GBP)",
+      "status": "clean",
+      "interactingSymbols": [
+        "..MemberLineTotal",
+        "..Total"
+      ],
+      "probedFunctions": 2
+    },
+    {
+      "left": "ben/member-pricing",
+      "right": "finn/price-labels",
+      "leftTitle": "Member pricing in the price layer (SHOP-42)",
+      "rightTitle": "Price labels for the shop front",
+      "status": "independent",
+      "probedFunctions": 0
+    },
+    {
+      "left": "ben/member-pricing",
+      "right": "gil/country-case",
+      "leftTitle": "Member pricing in the price layer (SHOP-42)",
+      "rightTitle": "Accept lowercase country codes",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "cara/free-shipping",
+      "right": "dev/bulk-discount",
+      "leftTitle": "Free shipping on orders of €50 or more",
+      "rightTitle": "10% bulk discount on 10+ units",
+      "status": "test-conflict",
+      "testConflicts": [
+        {
+          "test": "TestFreeShippingThreshold",
+          "package": "example.com/shop",
+          "from": "left",
+          "output": "shipping_test.go:8: Total(tea×15) = 5220, want 5250 (free shipping)"
+        }
+      ],
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "cara/free-shipping",
+      "right": "eve/multi-currency",
+      "leftTitle": "Free shipping on orders of €50 or more",
+      "rightTitle": "UnitPrice takes a currency (EUR, GBP)",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "cara/free-shipping",
+      "right": "finn/price-labels",
+      "leftTitle": "Free shipping on orders of €50 or more",
+      "rightTitle": "Price labels for the shop front",
+      "status": "independent",
+      "probedFunctions": 0
+    },
+    {
+      "left": "cara/free-shipping",
+      "right": "gil/country-case",
+      "leftTitle": "Free shipping on orders of €50 or more",
+      "rightTitle": "Accept lowercase country codes",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Shipping",
+        "..Total"
+      ],
+      "probedFunctions": 2
+    },
+    {
+      "left": "dev/bulk-discount",
+      "right": "eve/multi-currency",
+      "leftTitle": "10% bulk discount on 10+ units",
+      "rightTitle": "UnitPrice takes a currency (EUR, GBP)",
+      "status": "text-conflict",
+      "textConflicts": [
+        "prices.go"
+      ],
+      "probedFunctions": 0
+    },
+    {
+      "left": "dev/bulk-discount",
+      "right": "finn/price-labels",
+      "leftTitle": "10% bulk discount on 10+ units",
+      "rightTitle": "Price labels for the shop front",
+      "status": "independent",
+      "probedFunctions": 0
+    },
+    {
+      "left": "dev/bulk-discount",
+      "right": "gil/country-case",
+      "leftTitle": "10% bulk discount on 10+ units",
+      "rightTitle": "Accept lowercase country codes",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "eve/multi-currency",
+      "right": "finn/price-labels",
+      "leftTitle": "UnitPrice takes a currency (EUR, GBP)",
+      "rightTitle": "Price labels for the shop front",
+      "status": "build-conflict",
+      "buildError": "# example.com/shop [example.com/shop.test]\n./labels.go:7:62: not enough arguments in call to UnitPrice\n\thave (string)\n\twant (string, string)",
+      "probedFunctions": 0
+    },
+    {
+      "left": "eve/multi-currency",
+      "right": "gil/country-case",
+      "leftTitle": "UnitPrice takes a currency (EUR, GBP)",
+      "rightTitle": "Accept lowercase country codes",
+      "status": "clean",
+      "interactingSymbols": [
+        "..Total"
+      ],
+      "probedFunctions": 1
+    },
+    {
+      "left": "finn/price-labels",
+      "right": "gil/country-case",
+      "leftTitle": "Price labels for the shop front",
+      "rightTitle": "Accept lowercase country codes",
+      "status": "independent",
+      "probedFunctions": 0
+    }
+  ]
+}

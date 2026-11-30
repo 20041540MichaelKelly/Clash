@@ -1,0 +1,56 @@
+name: Clash cross-PR merge check
+description: >
+  Merges this pull request with every other open pull request in memory and
+  reports pairs that break together (build, tests or behaviour), even though
+  each is green on its own.
+branding:
+  icon: git-merge
+  color: red
+inputs:
+  github-token:
+    description: Token used to list open pull requests and post the comment
+    default: ${{ github.token }}
+  base:
+    description: Base branch the pull requests target
+    default: main
+  fail-on-conflict:
+    description: Fail the check when a definite breakage is found
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version: stable
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22   # built-in TypeScript stripping and node:sqlite
+    - name: Fetch open pull request heads
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        git fetch --no-tags origin "+refs/heads/${{ inputs.base }}:refs/remotes/origin/${{ inputs.base }}"
+        BRANCHES=""
+        for n in $(gh pr list --base "${{ inputs.base }}" --state open --json number --jq '.[].number'); do
+          git fetch --no-tags origin "+refs/pull/$n/head:refs/clash/pr-$n"
+          BRANCHES="$BRANCHES refs/clash/pr-$n"
+        done
+        echo "CLASH_BRANCHES=$BRANCHES" >> "$GITHUB_ENV"
+    - name: Run clash
+      shell: bash
+      run: |
+        go install github.com/20041540MichaelKelly/clash/cmd/clash@latest
+        set +e
+        clash -repo . -focus "refs/clash/pr-${{ github.event.pull_request.number }}" \
+          -format markdown $CLASH_BRANCHES > clash-report.md
+        echo "CLASH_EXIT=$?" >> "$GITHUB_ENV"
+    - name: Comment on the pull request
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: gh pr comment "${{ github.event.pull_request.number }}" --body-file clash-report.md --edit-last || gh pr comment "${{ github.event.pull_request.number }}" --body-file clash-report.md
+    - name: Gate
+      if: inputs.fail-on-conflict == 'true'
+      shell: bash
+      run: test "$CLASH_EXIT" != "1"
