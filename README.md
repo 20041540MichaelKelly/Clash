@@ -171,9 +171,9 @@ the grid.
 
 ## Website
 
-The project page lives in [`site/`](site/): one static HTML file, no build step.
-On Cloudflare Pages, connect this repo and set the build output directory to
-`site` (leave the build command empty).
+The project page lives in [`site/`](site/): static HTML, no build step. It
+deploys to Cloudflare as a Worker with static assets (`wrangler.jsonc`):
+`npx wrangler deploy`.
 
 ## Layout
 
