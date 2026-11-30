@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clash: find pull requests that break each other before you merge</title>
+<meta name="description" content="Clash merges every pair of open pull requests in memory and shows what breaks only when both land: builds, tests, database migrations and behaviour. Go, TypeScript, SQL and Prisma. Open source.">
+<meta property="og:title" content="Clash: your PR is green, theirs is green, together they're broken">
+<meta property="og:description" content="Find pull requests that break each other before you merge. Go, TypeScript, SQL and Prisma. Open source, MIT.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M6 4v10c0 6 10 6 10 12M26 4v10c0 6-10 6-10 12' fill='none' stroke='%232F6FED' stroke-width='3.5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='27' r='4' fill='%23D7263D'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #EEF2F7;
+    --paper-2: #E2E8F1;
+    --card: #FFFFFF;
+    --ink: #13203A;
+    --ink-2: #4A5876;
+    --line: #C9D3E2;
+    --blue: #2F6FED;
+    --amber: #D99A00;
+    --green: #1E9E6A;
+    --red: #D7263D;
+    --violet: #7A4FD6;
+    --display: "Bricolage Grotesque", "Avenir Next", system-ui, sans-serif;
+    --body: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
+    --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    --wrap: 1120px;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 400 18px/1.6 var(--body);
+    /* faint blueprint grid: the page is drawn on graph paper, like a git graph */
+    background-image:
+      linear-gradient(var(--paper-2) 1px, transparent 1px),
+      linear-gradient(90deg, var(--paper-2) 1px, transparent 1px);
+    background-size: 32px 32px;
+    background-position: -1px -1px;
+  }
+  a { color: var(--blue); text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; border-radius: 4px; }
+  code, pre { font-family: var(--mono); }
+  .wrap { max-width: var(--wrap); margin: 0 auto; padding: 0 24px; }
+
+  /* ---------- top bar ---------- */
+  .top { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .logo { display: flex; align-items: center; gap: 10px; font: 800 24px/1 var(--display); color: var(--ink); text-decoration: none; letter-spacing: -0.02em; }
+  .top nav { display: flex; gap: 22px; font-weight: 500; font-size: 16px; }
+  .top nav a { color: var(--ink-2); text-decoration: none; }
+  .top nav a:hover { color: var(--ink); }
+
+  /* ---------- hero ---------- */
+  .hero > * { min-width: 0; }
+  .hero { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: center; padding: 40px 0 72px; }
+  h1 {
+    font: 800 clamp(44px, 6.4vw, 80px)/0.98 var(--display);
+    letter-spacing: -0.035em;
+    margin: 0 0 24px;
+  }
+  h1 span { display: block; }
+  h1 .l { color: var(--blue); }
+  h1 .r { color: var(--amber); }
+  h1 .m { color: var(--red); }
+  .lede { font-size: 21px; color: var(--ink-2); max-width: 34ch; margin: 0 0 32px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 10px;
+    background: var(--ink); color: #fff; text-decoration: none;
+    font: 600 17px/1 var(--body); padding: 15px 22px; border-radius: 10px;
+  }
+  .btn:hover { background: #22345A; }
+  .copy {
+    display: inline-flex; align-items: center; gap: 12px;
+    background: var(--card); border: 1.5px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; font: 400 14px/1.2 var(--mono); color: var(--ink);
+    cursor: pointer; max-width: 100%; min-width: 0;
+  }
+  .copy code { overflow-x: auto; white-space: nowrap; min-width: 0; text-align: left; }
+  .copy .state { font: 600 13px/1 var(--body); color: var(--ink-2); white-space: nowrap; }
+  .copy[data-done] .state { color: var(--green); }
+
+  /* the merge graph */
+  .graph { position: relative; margin: 0; }
+  .graph svg { width: 100%; max-width: 100%; height: auto; display: block; overflow: visible; }
+  .graph .branch { fill: none; stroke-width: 7; stroke-linecap: round; }
+  .graph text { font-family: var(--body); }
+  .graph .lbl { font: 600 19px var(--mono); fill: var(--ink); }
+  .graph .pass { font: 600 18px var(--body); fill: var(--green); }
+  .verdict {
+    position: relative; margin: -8px auto 0;
+    width: min(380px, 100%);
+    background: var(--card); border: 2px solid var(--red); border-radius: 14px;
+    padding: 16px 18px; box-shadow: 0 10px 30px -12px rgba(215, 38, 61, 0.45);
+  }
+  .verdict p { margin: 0; font-size: 15px; line-height: 1.45; color: var(--ink-2); }
+  .verdict .call { font: 600 14px/1.4 var(--mono); color: var(--ink); margin-bottom: 6px; }
+  .verdict .num { font: 800 34px/1 var(--display); color: var(--red); letter-spacing: -0.02em; }
+  .verdict .num s { color: var(--ink-2); font-size: 20px; font-weight: 600; text-decoration-thickness: 2px; margin-left: 8px; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .graph .branch { stroke-dasharray: 600; stroke-dashoffset: 600; animation: draw 1.1s cubic-bezier(.6,.1,.2,1) forwards; }
+    .graph .branch.r { animation-delay: .15s; }
+    .graph .node, .graph .pass, .graph .lbl { opacity: 0; animation: show .4s ease forwards; animation-delay: .9s; }
+    .graph .merge { opacity: 0; transform-origin: 280px 330px; animation: pop .45s cubic-bezier(.3,1.6,.5,1) forwards; animation-delay: 1.25s; }
+    .verdict { opacity: 0; animation: rise .5s ease forwards; animation-delay: 1.5s; }
+    @keyframes draw { to { stroke-dashoffset: 0; } }
+    @keyframes show { to { opacity: 1; } }
+    @keyframes pop { from { opacity: 0; transform: scale(.2); } to { opacity: 1; transform: scale(1); } }
+    @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+  }
+
+  /* ---------- sections ---------- */
+  section { padding: 72px 0; }
+  h2 { font: 800 clamp(32px, 4.2vw, 48px)/1.05 var(--display); letter-spacing: -0.03em; margin: 0 0 14px; }
+  .intro { color: var(--ink-2); font-size: 19px; max-width: 60ch; margin: 0 0 40px; }
+
+  /* what it catches: a ledger, not cards */
+  .ledger { border-top: 2px solid var(--ink); }
+  .row { display: grid; grid-template-columns: 210px 1fr; gap: 28px; padding: 22px 0; border-bottom: 1px solid var(--line); }
+  .row h3 { margin: 0; font: 700 22px/1.2 var(--display); display: flex; align-items: baseline; gap: 10px; }
+  .row h3 i { width: 12px; height: 12px; border-radius: 50%; flex: none; transform: translateY(-1px); }
+  .row p { margin: 0; max-width: 68ch; }
+  .row p + p { margin-top: 6px; color: var(--ink-2); font-size: 16px; }
+  .row code { font-size: 0.86em; background: var(--card); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; }
+  .langs { font-size: 15px; color: var(--ink-2); }
+
+  /* the grid explorer: the memorable thing */
+  .explorer { display: grid; grid-template-columns: auto 1fr; gap: 40px; align-items: start; }
+  .matrix { display: grid; grid-template-columns: 170px repeat(10, 34px); gap: 4px; font: 500 13px/1 var(--body); }
+  .matrix .h { color: var(--ink-2); display: flex; align-items: center; }
+  .matrix .colh { justify-content: center; font: 600 12px var(--mono); }
+  .matrix .rowh { justify-content: flex-start; white-space: nowrap; font: 500 13px var(--mono); padding-right: 8px; }
+  .cell {
+    width: 34px; height: 34px; border-radius: 7px; border: 0; padding: 0; cursor: default;
+    background: var(--card); box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .cell.self { background: transparent; box-shadow: none; }
+  .cell[data-s] { cursor: pointer; }
+  .cell[data-s="break"] { background: var(--red); box-shadow: none; }
+  .cell[data-s="review"] { background: var(--amber); box-shadow: none; }
+  .cell[data-s="clean"] { background: var(--green); box-shadow: none; }
+  .cell[aria-pressed="true"] { outline: 3px solid var(--ink); outline-offset: 2px; }
+  .cell[data-s]:hover { filter: brightness(1.08); }
+  .key { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 18px; font-size: 14px; color: var(--ink-2); }
+  .key span { display: inline-flex; align-items: center; gap: 7px; }
+  .key b { width: 14px; height: 14px; border-radius: 4px; display: inline-block; }
+  .detail {
+    background: var(--card); border: 1.5px solid var(--line); border-radius: 16px; padding: 26px 28px;
+    min-height: 320px; position: sticky; top: 24px;
+  }
+  .detail .pair { font: 600 15px/1.4 var(--mono); margin: 0 0 4px; }
+  .detail .titles { color: var(--ink-2); font-size: 15px; margin: 0 0 18px; }
+  .badge { display: inline-block; font: 600 14px/1 var(--body); padding: 7px 11px; border-radius: 999px; color: #fff; margin-bottom: 16px; }
+  .detail h3 { font: 700 24px/1.2 var(--display); margin: 0 0 10px; letter-spacing: -0.01em; }
+  .detail p { margin: 0 0 12px; }
+  .detail pre { margin: 14px 0 0; background: var(--paper); border-radius: 10px; padding: 14px 16px; font-size: 13.5px; line-height: 1.55; overflow-x: auto; white-space: pre-wrap; }
+  .detail .empty { color: var(--ink-2); }
+
+  /* how it works: a real sequence, so numbered */
+  .steps { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; counter-reset: s; position: relative; }
+  .steps::before { content: ""; position: absolute; left: 22px; right: 22px; top: 22px; height: 3px; background: var(--ink); }
+  .steps li { position: relative; padding-right: 26px; counter-increment: s; }
+  .steps li::before {
+    content: counter(s); position: relative; display: grid; place-items: center;
+    width: 46px; height: 46px; border-radius: 50%; background: var(--paper); border: 3px solid var(--ink);
+    font: 800 20px/1 var(--display); margin-bottom: 18px;
+  }
+  .steps li:last-child::before { background: var(--red); border-color: var(--red); color: #fff; }
+  .steps h3 { font: 700 21px/1.25 var(--display); margin: 0 0 8px; }
+  .steps p { margin: 0; color: var(--ink-2); font-size: 16px; }
+
+  /* use it */
+  .use { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+  .use h3 { font: 700 22px/1.2 var(--display); margin: 0 0 8px; }
+  .use p { margin: 0 0 16px; color: var(--ink-2); font-size: 16px; }
+  .code {
+    background: var(--ink); color: #E6ECF7; border-radius: 14px; padding: 20px 22px;
+    font-size: 13.5px; line-height: 1.6; overflow-x: auto; margin: 0;
+  }
+  .code .c { color: #8FA2C4; }
+  .code .k { color: #FFC94D; }
+  .code .s { color: #7FD8AE; }
+
+  .limits { margin-top: 36px; font-size: 16px; color: var(--ink-2); max-width: 75ch; }
+
+  footer { border-top: 2px solid var(--ink); padding: 32px 0 56px; margin-top: 24px; display: flex; flex-wrap: wrap; gap: 16px 32px; justify-content: space-between; font-size: 16px; color: var(--ink-2); }
+  footer a { color: var(--ink); }
+
+  @media (max-width: 960px) {
+    .hero { grid-template-columns: 1fr; gap: 24px; padding-top: 16px; }
+    .graph { max-width: 520px; margin: 0 auto 40px; width: 100%; }
+    .explorer { grid-template-columns: 1fr; }
+    .detail { position: static; min-height: 0; }
+    .steps { grid-template-columns: 1fr 1fr; row-gap: 36px; }
+    .steps::before { display: none; }
+    .use { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    body { font-size: 17px; }
+    .top nav a:not(.gh) { display: none; }
+    h1 { font-size: 40px; }
+    .lede { font-size: 18px; }
+    .row { grid-template-columns: 1fr; gap: 6px; }
+    .matrix { grid-template-columns: 110px repeat(10, minmax(0, 1fr)); gap: 3px; }
+    .cell { width: 100%; height: auto; aspect-ratio: 1; border-radius: 5px; }
+    .matrix .rowh { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+    .steps { grid-template-columns: 1fr; }
+    section { padding: 56px 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="logo" href="#" aria-label="Clash home">
+      <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 4v10c0 6 10 6 10 12" fill="none" stroke="#2F6FED" stroke-width="3.5" stroke-linecap="round"/><path d="M26 4v10c0 6-10 6-10 12" fill="none" stroke="#D99A00" stroke-width="3.5" stroke-linecap="round"/><circle cx="16" cy="27" r="4" fill="#D7263D"/></svg>
+      Clash
+    </a>
+    <nav aria-label="Main">
+      <a href="#catches">What it catches</a>
+      <a href="#demo">Demo</a>
+      <a href="#use">Use it</a>
+      <a class="gh" href="https://github.com/20041540MichaelKelly/Clash">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <h1>
+          <span class="l">Your PR is green.</span>
+          <span class="r">Theirs is green.</span>
+          <span class="m">Together, they’re broken.</span>
+        </h1>
+        <p class="lede">CI tests each pull request against main, never against the other open ones. Clash merges every pair in memory and shows you what breaks before anyone clicks merge.</p>
+        <div class="actions">
+          <a class="btn" href="https://github.com/20041540MichaelKelly/Clash">
+            <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+            View on GitHub
+          </a>
+          <button class="copy" type="button" data-copy="go install github.com/20041540MichaelKelly/clash/cmd/clash@latest" aria-label="Copy install command">
+            <code>go install github.com/20041540MichaelKelly/clash/cmd/clash@latest</code>
+            <span class="state" aria-live="polite">Copy</span>
+          </button>
+        </div>
+      </div>
+
+      <figure class="graph" aria-label="Two pull requests, each passing on its own, merge into a broken result: the member price shows €12.80 instead of €16.00.">
+        <svg viewBox="0 0 560 400" width="560" height="400" role="img" aria-hidden="true">
+          <path class="branch l" d="M60 20 V150 C60 250 280 240 280 330" stroke="#2F6FED"/>
+          <path class="branch r" d="M500 20 V150 C500 250 280 240 280 330" stroke="#D99A00"/>
+          <circle class="node" cx="60" cy="70" r="15" fill="#fff" stroke="#2F6FED" stroke-width="6"/>
+          <circle class="node" cx="500" cy="150" r="15" fill="#fff" stroke="#D99A00" stroke-width="6"/>
+          <text class="lbl" x="90" y="65">ana/member-discount</text>
+          <text class="pass" x="90" y="92">✓ tests pass, €16.00</text>
+          <text class="lbl" x="470" y="143" text-anchor="end">ben/member-quote</text>
+          <text class="pass" x="470" y="170" text-anchor="end">✓ tests pass, €16.00</text>
+          <g class="merge">
+            <circle cx="280" cy="330" r="26" fill="#D7263D"/>
+            <path d="M269 319 L291 341 M291 319 L269 341" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+          </g>
+        </svg>
+        <figcaption class="verdict">
+          <p class="call">quote("indoor", 1, member)</p>
+          <p class="num">€12.80 <s>€16.00</s></p>
+          <p>Both developers built the same 20% member discount in different places. Git merges cleanly. Merged, it is applied twice.</p>
+        </figcaption>
+      </figure>
+    </div>
+
+    <section id="catches" aria-labelledby="catches-h">
+      <h2 id="catches-h">What breaks only when both land</h2>
+      <p class="intro">Every check compares main, each branch, and the merge. Clash only reports problems that exist in the merge and in neither branch alone.</p>
+      <div class="ledger">
+        <div class="row">
+          <h3><i style="background:var(--red)"></i>Build</h3>
+          <div><p>One PR renames <code>isOpen</code> to <code>isOpenAt</code>. Another adds a file that imports <code>isOpen</code>. Both compile; the merge doesn’t.</p><p class="langs">Go compiler, and every Node/TypeScript module loaded after merging.</p></div>
+        </div>
+        <div class="row">
+          <h3><i style="background:var(--red)"></i>Database</h3>
+          <div><p>Two PRs both add <code>Member.phone</code>. The merged <code>schema.prisma</code> defines it twice, and the second migration fails with <code>duplicate column name</code>.</p><p class="langs">SQL and Prisma migrations replayed in a scratch database, in both possible deploy orders.</p></div>
+        </div>
+        <div class="row">
+          <h3><i style="background:var(--red)"></i>Tests</h3>
+          <div><p>“Last slot of the day is floodlit” passes on its branch, then fails once another PR closes the club an hour earlier.</p><p class="langs"><code>go test</code> and <code>node --test</code>, compared test by test.</p></div>
+        </div>
+        <div class="row">
+          <h3><i style="background:var(--red)"></i>Behaviour</h3>
+          <div><p>No test notices, but a member now pays €12.80 instead of €16.00. Clash generates inputs for every function both PRs can affect and runs them on all four versions.</p><p class="langs">Go and TypeScript functions, judged with the three-way semantic merge rule.</p></div>
+        </div>
+        <div class="row">
+          <h3><i style="background:var(--amber)"></i>Worth a look</h3>
+          <div><p>An earlier closing time changes what a brand-new <code>openHours()</code> returns. Not necessarily a bug, so Clash asks a human instead of blocking.</p><p class="langs">Review findings never fail the check.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="demo" aria-labelledby="demo-h">
+      <h2 id="demo-h">Ten open PRs, 45 pairs, 25 seconds</h2>
+      <p class="intro">This is Clash’s real output for the demo court-booking app: Next.js, TypeScript and Prisma, with every branch green on its own. Pick a coloured square to see what it found.</p>
+      <div class="explorer">
+        <div>
+          <div class="matrix" id="matrix" role="grid" aria-label="Pairs of pull requests and what happens when they merge"></div>
+          <div class="key" aria-hidden="true">
+            <span><b style="background:var(--red)"></b>Breaks</span>
+            <span><b style="background:var(--amber)"></b>Worth a look</span>
+            <span><b style="background:var(--green)"></b>Touch the same code, verified safe</span>
+            <span><b style="background:var(--card);box-shadow:inset 0 0 0 1px var(--line)"></b>Never meet</span>
+          </div>
+        </div>
+        <div class="detail" id="detail" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <section aria-labelledby="how-h">
+      <h2 id="how-h">How it works</h2>
+      <p class="intro">No servers and no database of your code. It runs where your CI already runs.</p>
+      <ol class="steps">
+        <li><h3>Merge in memory</h3><p>Each pair of branches is merged with <code>git merge-tree</code>. Nothing in your checkout changes.</p></li>
+        <li><h3>Find where changes meet</h3><p>A call graph of each version shows which functions reach a change from both PRs. Everything else is skipped.</p></li>
+        <li><h3>Run all four versions</h3><p>Builds, tests, migrations and ~200 generated inputs per function run on main, left, right and the merge.</p></li>
+        <li><h3>Report the difference</h3><p>Anything broken only in the merge is posted on the PR, with the exact input that proves it.</p></li>
+      </ol>
+    </section>
+
+    <section id="use" aria-labelledby="use-h">
+      <h2 id="use-h">Use it</h2>
+      <p class="intro">Free and open source under the MIT licence.</p>
+      <div class="use">
+        <div>
+          <h3>On every pull request</h3>
+          <p>The GitHub Action checks each PR against every other open PR and keeps one comment up to date.</p>
+<pre class="code"><span class="c"># .github/workflows/clash.yml</span>
+<span class="k">name:</span> clash
+<span class="k">on:</span> pull_request
+<span class="k">permissions:</span>
+  <span class="k">contents:</span> read
+  <span class="k">pull-requests:</span> write
+<span class="k">jobs:</span>
+  <span class="k">clash:</span>
+    <span class="k">runs-on:</span> ubuntu-latest
+    <span class="k">steps:</span>
+      - <span class="k">uses:</span> actions/checkout@v4
+        <span class="k">with:</span>
+          <span class="k">fetch-depth:</span> 0
+      - <span class="k">uses:</span> <span class="s">20041540MichaelKelly/Clash@main</span></pre>
+        </div>
+        <div>
+          <h3>From your terminal</h3>
+          <p>See every open branch at once before a release, or try the demos.</p>
+<pre class="code"><span class="c"># all local branches against each other</span>
+clash -repo . -all
+
+<span class="c"># one PR against the rest, as a PR comment</span>
+clash -repo . -all -focus my-branch -format markdown
+
+<span class="c"># the full-stack demo from this page</span>
+go run ./cmd/mkdemo -stack fullstack /tmp/club
+clash -repo /tmp/club -all</pre>
+        </div>
+      </div>
+      <p class="limits">Clash is an early prototype. It supports Go, TypeScript and JavaScript (Node, Next.js), SQL migrations and Prisma. Generated inputs give evidence, not proof: every reported example is real, but silence isn’t a guarantee. Feedback and false alarms are welcome on <a href="https://github.com/20041540MichaelKelly/Clash/issues">GitHub issues</a>.</p>
+    </section>
+  </main>
+
+  <footer>
+    <span>Clash is MIT licensed. Built by <a href="https://github.com/20041540MichaelKelly">Michael Kelly</a>.</span>
+    <span><a href="https://github.com/20041540MichaelKelly/Clash">Source</a> &nbsp; <a href="https://github.com/20041540MichaelKelly/Clash/blob/main/CONTRIBUTING.md">Contribute</a></span>
+  </footer>
+</div>
+
+<script>
+// Real results from: clash -repo /tmp/club -all (examples/demo-fullstack-report.txt)
+const branches = [
+  ["ana/member-discount", "Members pay 20% less"],
+  ["ben/member-quote", "Show member price on the booking page"],
+  ["cara/winter-hours", "Winter hours: close at 21:00"],
+  ["dev/floodlights", "Floodlit evening slots"],
+  ["eve/rename-is-open", "Rename isOpen to isOpenAt"],
+  ["finn/availability-api", "Availability endpoint helper"],
+  ["gil/member-phone", "Store member phone numbers"],
+  ["hana/sms-reminders", "SMS booking reminders"],
+  ["ivan/full-name", "Rename Member.name to fullName"],
+  ["jo/member-search", "Search members by name"],
+];
+const findings = {
+  "1-2": { s: "break", kind: "Behaviour: duplicate change", title: "The discount is applied twice",
+    text: "Both PRs implement ticket CLUB-12, one in bookingPrice and one in quote. Neither has tests for it, and git merges them cleanly.",
+    out: 'quote("indoor", 1, true)\n  main   €20.00\n  ana    €16.00\n  ben    €16.00\n  merged €12.80   expected €16.00\n\n96 of 200 generated inputs differ' },
+  "3-4": { s: "break", kind: "Tests", title: "A test passes alone and fails after merging",
+    text: "Dev’s new test expects 21:00 to be a floodlit slot. Cara’s winter hours close the club at 21:00.",
+    out: "test: last slot of the day is floodlit\n  passes on dev/floodlights\n  FAILS after merge\n  expected true, got false" },
+  "4-5": { s: "break", kind: "Build", title: "An import that no longer exists",
+    text: "Eve renames isOpen to isOpenAt and updates every caller on her branch. Dev’s new file still imports the old name.",
+    out: "src/lib/floodlights.ts:\n  The requested module './slots.ts' does not\n  provide an export named 'isOpen'" },
+  "5-6": { s: "break", kind: "Build", title: "The same rename breaks a second PR",
+    text: "Finn’s availability helper also imports isOpen.",
+    out: "src/lib/availability.ts:\n  The requested module './slots.ts' does not\n  provide an export named 'isOpen'" },
+  "7-8": { s: "break", kind: "Database", title: "Two PRs add the same column",
+    text: "Gil and Hana both add Member.phone. Git merges schema.prisma cleanly because the lines are in different places.",
+    out: "migration 20261121110000_sms_reminders fails:\n  duplicate column name: phone\n\nschema.prisma defines field \"phone\" twice\nin model Member" },
+  "9-10": { s: "break", kind: "Database", title: "A rename meets a new query",
+    text: "Ivan renames Member.name to fullName. Jo adds a search on name with an index migration.",
+    out: "migration 20261123130000_member_name_index fails:\n  no such column: \"name\"\n\nsrc/lib/search.ts uses Member.name,\nwhich ivan/full-name renames" },
+  "3-6": { s: "review", kind: "Worth a look", title: "A new function changes meaning",
+    text: "Finn’s new openHours() will stop at 20:00 once Cara’s winter hours land. Probably fine, but Finn should know.",
+    out: "openHours()\n  finn   [7 … 21]\n  merged [7 … 20]" },
+  "3-5": { s: "clean", kind: "Verified safe", title: "A rename is not a conflict",
+    text: "Both PRs touch the opening-hours check. Clash spots that Eve’s change is a pure rename, runs the old name on older versions, and finds Cara’s new hours behave exactly as intended after the merge.",
+    out: "isOpenAt(21)\n  cara   false\n  eve    true (as isOpen on main)\n  merged false   as expected" },
+};
+const matrix = document.getElementById("matrix");
+const detail = document.getElementById("detail");
+const label = (b) => b.split("/")[1];
+function show(key, i, j) {
+  const f = findings[key];
+  const colour = { break: "var(--red)", review: "var(--amber)", clean: "var(--green)" }[f.s];
+  const pre = document.createElement("pre");
+  pre.textContent = f.out;
+  detail.innerHTML = "";
+  const head = document.createElement("p"); head.className = "pair"; head.textContent = branches[i][0] + " × " + branches[j][0];
+  const titles = document.createElement("p"); titles.className = "titles"; titles.textContent = "“" + branches[i][1] + "” and “" + branches[j][1] + "”";
+  const badge = document.createElement("span"); badge.className = "badge"; badge.style.background = colour; badge.textContent = f.kind;
+  const h = document.createElement("h3"); h.textContent = f.title;
+  const p = document.createElement("p"); p.textContent = f.text;
+  detail.append(head, titles, badge, h, p, pre);
+}
+function empty() {
+  detail.innerHTML = '<p class="empty">Pick a coloured square. Grey squares are pairs whose changes never meet, so they can merge in any order. That covers 37 of the 45 pairs.</p>';
+}
+// header row
+matrix.append(Object.assign(document.createElement("div"), { className: "h" }));
+branches.forEach((_, j) => matrix.append(Object.assign(document.createElement("div"), { className: "h colh", textContent: j + 1, ariaHidden: "true" })));
+let first = null;
+branches.forEach((b, i) => {
+  matrix.append(Object.assign(document.createElement("div"), { className: "h rowh", textContent: (i + 1) + " " + label(b[0]) }));
+  branches.forEach((c, j) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cell" + (i === j ? " self" : "");
+    const key = Math.min(i, j) + 1 + "-" + (Math.max(i, j) + 1);
+    if (i === j) { btn.tabIndex = -1; btn.setAttribute("aria-hidden", "true"); }
+    else if (findings[key]) {
+      btn.dataset.s = findings[key].s;
+      btn.setAttribute("aria-pressed", "false");
+      btn.setAttribute("aria-label", label(b[0]) + " with " + label(c[0]) + ": " + findings[key].kind);
+      btn.addEventListener("click", () => {
+        matrix.querySelectorAll('[aria-pressed="true"]').forEach(x => x.setAttribute("aria-pressed", "false"));
+        matrix.querySelectorAll('[data-key="' + key + '"]').forEach(x => x.setAttribute("aria-pressed", "true"));
+        show(key, Math.min(i, j), Math.max(i, j));
+      });
+      btn.dataset.key = key;
+      if (!first && key === "1-2") first = btn;
+    } else {
+      btn.disabled = true;
+      btn.setAttribute("aria-label", label(b[0]) + " with " + label(c[0]) + ": never meet");
+    }
+    matrix.append(btn);
+  });
+});
+if (first) first.click(); else empty();
+
+// copy install command
+document.querySelectorAll(".copy").forEach(el => el.addEventListener("click", async () => {
+  const state = el.querySelector(".state");
+  try { await navigator.clipboard.writeText(el.dataset.copy); el.dataset.done = ""; state.textContent = "Copied"; }
+  catch { state.textContent = "Select and copy"; }
+  setTimeout(() => { delete el.dataset.done; state.textContent = "Copy"; }, 2000);
+}));
+</script>
+</body>
+</html>
