@@ -14,7 +14,7 @@ anyone clicks merge.
 
 | Layer | What it catches | Go | TypeScript / Node / Next.js | SQL / Prisma |
 |---|---|---|---|---|
-| ✖ text | git can't merge the files | ✓ | ✓ | ✓ |
+| ⊘ git | git can't merge the files (reported for completeness, never fails the check) | ✓ | ✓ | ✓ |
 | ✖ build | each side compiles, the merge doesn't (rename + new caller) | `go build` + test compile | imports every module (missing exports, broken imports) | — |
 | ✖ database | migrations or schema break only when combined | — | — | migrations replayed in SQLite, both deploy orders, schema.prisma drift, code using removed fields |
 | ✖ tests | a test passes on its own branch, fails after merge | `go test -json` | `node --test` (TAP) | — |
@@ -126,6 +126,25 @@ plain `migrations/*.sql` / `*.up.sql`) that **both** branches add to:
 - for Prisma: the merged `schema.prisma` must be valid (no duplicated fields),
   match the migrated database, and not be queried (`prisma.member.findMany({
   where: { name … } })`) on fields that another branch removed
+
+## Keeping the noise down
+
+Real repositories are full of conflicts that say nothing about the code.
+Clash handles them so they don't hide the real problems:
+
+- **Lockfiles** (`yarn.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`,
+  `Cargo.lock`, `poetry.lock` and others): a conflict is resolved
+  automatically by taking one side, and every check still runs on the code.
+  Regenerate the lockfile after merging.
+- **`package.json`:** merged key by key, so two PRs bumping *different*
+  dependencies on neighbouring lines no longer count as a conflict. The same
+  dependency bumped to two versions stays a conflict.
+- **Ordinary git conflicts** in code are listed at the end of the report and
+  never fail the check: GitHub already shows them. Use `-fail-on-git-conflict`
+  if you want them to.
+- **Skip branches** with `-exclude 'dependabot/*' -exclude staging`
+  (repeatable globs). The GitHub Action skips draft and bot PRs by default
+  (`include-drafts`, `include-bots`).
 
 ## Using it on a team
 

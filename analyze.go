@@ -72,6 +72,7 @@ type PairReport struct {
 	RightTitle    string             `json:"rightTitle"`
 	Status        Status             `json:"status"`
 	TextConflicts []string           `json:"textConflicts,omitempty"`
+	AutoResolved  []string           `json:"autoResolved,omitempty"` // dependency files Clash resolved to keep checking
 	BuildError    string             `json:"buildError,omitempty"`
 	Tests         []TestConflict     `json:"testConflicts,omitempty"`
 	Behavior      []BehaviorConflict `json:"behaviorConflicts,omitempty"`
@@ -296,6 +297,7 @@ func (a *Analyzer) AnalyzePair(left, right string) (*PairReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.AutoResolved = m.AutoResolved
 	if len(m.Conflicts) > 0 {
 		r.Status, r.TextConflicts = StatusText, m.Conflicts
 		return r, nil

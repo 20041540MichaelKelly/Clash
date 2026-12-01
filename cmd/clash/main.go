@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 
 	"github.com/20041540MichaelKelly/clash"
@@ -26,6 +27,9 @@ func main() {
 	format := flag.String("format", "text", "text | markdown | json")
 	inputs := flag.Int("inputs", 200, "generated inputs per probed function")
 	noTests := flag.Bool("no-tests", false, "skip running existing test suites")
+	failOnGit := flag.Bool("fail-on-git-conflict", false, "also exit 1 on ordinary git conflicts")
+	var excludes multiFlag
+	flag.Var(&excludes, "exclude", "skip branches matching a glob, e.g. 'dependabot/*' (repeatable)")
 	flag.Parse()
 
 	g := clash.Git{Dir: *repo}
@@ -41,6 +45,7 @@ func main() {
 			}
 		}
 	}
+	branches = filterBranches(branches, excludes, *focus)
 	if *focus != "" && !contains(branches, *focus) {
 		branches = append([]string{*focus}, branches...)
 	}
@@ -84,10 +89,32 @@ func main() {
 		run.WriteText(os.Stdout)
 	}
 	for _, p := range run.Pairs {
-		if p.Status.Severe() {
+		if p.Status.Severe() || (*failOnGit && p.Status == clash.StatusText) {
 			os.Exit(1)
 		}
 	}
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+// filterBranches drops branches matching any exclude glob (never the focus).
+func filterBranches(branches []string, excludes []string, focus string) []string {
+	var out []string
+	for _, b := range branches {
+		skip := false
+		for _, pat := range excludes {
+			if ok, _ := path.Match(pat, b); ok && b != focus {
+				skip = true
+			}
+		}
+		if !skip {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func contains(xs []string, s string) bool {

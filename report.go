@@ -16,7 +16,7 @@ type Run struct {
 func (s Status) Icon() string {
 	switch s {
 	case StatusText:
-		return "✖ text"
+		return "⊘ git"
 	case StatusBuild:
 		return "✖ build"
 	case StatusSchema:
@@ -35,7 +35,10 @@ func (s Status) Icon() string {
 	return string(s)
 }
 
-func (s Status) Severe() bool { return s.Rank() <= StatusBehavior.Rank() }
+// Severe reports a breakage Clash found that a normal git merge would not
+// show. Plain git conflicts are reported but are not Clash findings: GitHub
+// already flags them, and they are resolved by hand anyway.
+func (s Status) Severe() bool { return s != StatusText && s.Rank() <= StatusBehavior.Rank() }
 
 // displayName turns "..Total" (root package) into "Total".
 func displayName(key string) string {
@@ -99,9 +102,15 @@ func (r *Run) WriteText(w io.Writer) {
 		}
 		fmt.Fprintln(w)
 	}
-	fmt.Fprintln(w, "\n✖ = breaks when both merge   ⚠ = changes interact, a human should confirm   ✓ = interacting, verified safe   · = never meet")
+	fmt.Fprintln(w, "\n✖ = merges cleanly but breaks   ⚠ = changes interact, a human should confirm   ✓ = interacting, verified safe")
+	fmt.Fprintln(w, "· = never meet   ⊘ = ordinary git conflict (GitHub shows these; Clash checks what's underneath once they're fixed)")
 
+	var gitPairs []string
 	for _, p := range r.sortedPairs() {
+		if p.Status == StatusText {
+			gitPairs = append(gitPairs, fmt.Sprintf("  %s × %s: %s", short(p.Left), short(p.Right), strings.Join(p.TextConflicts, ", ")))
+			continue
+		}
 		if p.Status == StatusClean || p.Status == StatusIndep {
 			continue
 		}
@@ -109,13 +118,27 @@ func (r *Run) WriteText(w io.Writer) {
 		fmt.Fprintf(w, "  %q  ×  %q\n", p.LeftTitle, p.RightTitle)
 		writePairBody(w, p, false)
 	}
-	clean := 0
+	if len(gitPairs) > 0 {
+		fmt.Fprintf(w, "\n%s\nOrdinary git conflicts (fix by hand; listed for completeness):\n%s\n", strings.Repeat("─", 72), strings.Join(gitPairs, "\n"))
+	}
+	clean, git, deps, found := 0, 0, 0, 0
 	for _, p := range r.Pairs {
-		if p.Status == StatusClean || p.Status == StatusIndep {
+		switch {
+		case p.Status == StatusClean || p.Status == StatusIndep:
 			clean++
+		case p.Status == StatusText:
+			git++
+		default:
+			found++
+		}
+		if len(p.AutoResolved) > 0 {
+			deps++
 		}
 	}
-	fmt.Fprintf(w, "\n%d of %d pairs can merge in any order.\n", clean, len(r.Pairs))
+	fmt.Fprintf(w, "\nSummary: %d breakages or review items git would not show, %d ordinary git conflicts, %d pairs safe.\n", found, git, clean)
+	if deps > 0 {
+		fmt.Fprintf(w, "%d pairs only clashed in lockfiles or package.json; Clash resolved those automatically and checked the code underneath. Regenerate the lockfile after merging.\n", deps)
+	}
 }
 
 func writePairBody(w io.Writer, p *PairReport, md bool) {
@@ -129,9 +152,12 @@ func writePairBody(w io.Writer, p *PairReport, md bool) {
 	if md {
 		ind = ""
 	}
+	if len(p.AutoResolved) > 0 {
+		fmt.Fprintf(w, "%snote: %s also conflict; resolved automatically for checking (regenerate after merge)\n", ind, strings.Join(p.AutoResolved, ", "))
+	}
 	switch p.Status {
 	case StatusText:
-		fmt.Fprintf(w, "%sgit cannot merge: %s\n", ind, strings.Join(p.TextConflicts, ", "))
+		fmt.Fprintf(w, "%sgit cannot merge %s, so deeper checks wait until that is fixed\n", ind, strings.Join(p.TextConflicts, ", "))
 		return
 	case StatusBuild:
 		fmt.Fprintf(w, "%sEach branch compiles alone; the merge does not:\n", ind)
@@ -241,7 +267,7 @@ func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 		fmt.Fprintf(w, "| `%s` | %s |\n", other, p.Status.Icon())
 	}
 	for _, p := range pairs {
-		if p.Status == StatusClean || p.Status == StatusIndep {
+		if p.Status == StatusClean || p.Status == StatusIndep || p.Status == StatusText {
 			continue
 		}
 		fmt.Fprintf(w, "\n<details><summary><b>%s × %s</b>: %s</summary>\n\n", p.Left, p.Right, p.Status)
