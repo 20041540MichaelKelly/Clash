@@ -16,6 +16,12 @@ inputs:
   fail-on-conflict:
     description: Fail the check when a definite breakage is found
     default: "true"
+  include-drafts:
+    description: Also compare against draft pull requests
+    default: "false"
+  include-bots:
+    description: Also compare against bot pull requests (Dependabot, Renovate)
+    default: "false"
 runs:
   using: composite
   steps:
@@ -31,8 +37,13 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
       run: |
         git fetch --no-tags origin "+refs/heads/${{ inputs.base }}:refs/remotes/origin/${{ inputs.base }}"
+        SELF="${{ github.event.pull_request.number }}"
+        FILTER='.[]'
+        if [ "${{ inputs.include-drafts }}" != "true" ]; then FILTER="$FILTER | select(.isDraft | not)"; fi
+        if [ "${{ inputs.include-bots }}" != "true" ]; then FILTER="$FILTER | select(.author.is_bot | not)"; fi
         BRANCHES=""
-        for n in $(gh pr list --base "${{ inputs.base }}" --state open --json number --jq '.[].number'); do
+        for n in $( (echo "$SELF"; gh pr list --base "${{ inputs.base }}" --state open --limit 200 \
+              --json number,isDraft,author --jq "$FILTER | .number") | sort -un); do
           git fetch --no-tags origin "+refs/pull/$n/head:refs/clash/pr-$n"
           BRANCHES="$BRANCHES refs/clash/pr-$n"
         done
