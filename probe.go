@@ -40,6 +40,15 @@ type ProbeSpec struct {
 }
 
 // rk is the key a probe's results are stored under.
+// group is the unit probes are run in together: a Go package, or all of
+// the TypeScript (one Node process).
+func (p *ProbeSpec) group() string {
+	if p.Lang == "ts" {
+		return "ts"
+	}
+	return "go:" + p.Pkg
+}
+
 func (p *ProbeSpec) rk() string {
 	if p.Lang == "ts" {
 		return p.Key

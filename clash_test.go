@@ -10,29 +10,22 @@ import (
 
 // ---- judging rules ----
 
-func spec(inputs ...string) *ProbeSpec {
-	return &ProbeSpec{Key: "..F", Name: "F", Calls: inputs, Inputs: inputs}
-}
-
-// results builds the four-version result maps from per-input tuples.
-func results(rows [][4]string) (map[string]map[string][]string, map[string]map[string][]string) {
-	res := map[string]map[string][]string{"base": {}, "left": {}, "right": {}, "merge": {}}
-	for i, name := range []string{"base", "left", "right", "merge"} {
-		for _, r := range rows {
-			res[name]["F"] = append(res[name]["F"], r[i])
-		}
+// outputs builds the four versions' results from per-input tuples.
+func outputs(rows [][4]string) Outputs {
+	var o Outputs
+	for _, r := range rows {
+		o.Base, o.Left, o.Right, o.Merge = append(o.Base, r[0]), append(o.Left, r[1]), append(o.Right, r[2]), append(o.Merge, r[3])
 	}
-	again := map[string]map[string][]string{"base": res["base"], "merge": res["merge"]}
-	return res, again
+	o.BaseAgain, o.MergeAgain = o.Base, o.Merge
+	return o
 }
 
-func judgeRows(rows ...[4]string) *BehaviorConflict {
+func judgeRows(rows ...[4]string) *Finding {
 	in := make([]string, len(rows))
 	for i := range in {
 		in[i] = string(rune('a' + i))
 	}
-	res, again := results(rows)
-	return judge(spec(in...), res, again)
+	return Judge("F()", in, outputs(rows))
 }
 
 func TestJudgeKinds(t *testing.T) {
@@ -66,9 +59,9 @@ func TestJudgeKinds(t *testing.T) {
 }
 
 func TestJudgeIgnoresNondeterministicOutputs(t *testing.T) {
-	res, again := results([][4]string{{"1", "2", "1", "1"}})
-	again["merge"] = map[string][]string{"F": {"7"}} // merge result changed between runs
-	if got := judge(spec("a"), res, again); got != nil {
+	o := outputs([][4]string{{"1", "2", "1", "1"}})
+	o.MergeAgain = []string{"7"} // merge result changed between runs
+	if got := Judge("F()", []string{"a"}, o); got != nil {
 		t.Fatalf("flaky output must be ignored, got %+v", got)
 	}
 }
@@ -243,19 +236,19 @@ func TestDemoRepository(t *testing.T) {
 			t.Fatal(err)
 		}
 		if r.Status != w.status {
-			t.Errorf("%s × %s: status %s, want %s (%+v)", w.a, w.b, r.Status, w.status, r.Behavior)
+			t.Errorf("%s × %s: status %s, want %s (%+v)", w.a, w.b, r.Status, w.status, r.Findings)
 			continue
 		}
-		if w.kind != "" && (len(r.Behavior) == 0 || r.Behavior[0].Kind != w.kind) {
-			t.Errorf("%s × %s: kind %+v, want %s", w.a, w.b, r.Behavior, w.kind)
+		if b := r.Of(LayerBehaviour); w.kind != "" && (len(b) == 0 || b[0].Kind != w.kind) {
+			t.Errorf("%s × %s: kind %+v, want %s", w.a, w.b, b, w.kind)
 		}
-		if w.status == StatusTest && (len(r.Tests) != 1 || r.Tests[0].Test != "TestFreeShippingThreshold") {
-			t.Errorf("test conflict should name TestFreeShippingThreshold, got %+v", r.Tests)
+		if tests := r.Of(LayerTests); w.status == StatusTest && (len(tests) != 1 || !strings.Contains(tests[0].Where, "TestFreeShippingThreshold")) {
+			t.Errorf("test conflict should name TestFreeShippingThreshold, got %+v", tests)
 		}
 	}
 	// The headline witness: a member buying one tea in Ireland.
 	r, _ := an.AnalyzePair("ana/member-discount", "ben/member-pricing")
-	w := r.Behavior[0].Witnesses[0]
+	w := r.Of(LayerBehaviour)[0].Witnesses[0]
 	if w.Input != `"tea", 1, true, "IE"` || w.Merge != "779" || w.Want != "810" {
 		t.Errorf("headline witness = %+v", w)
 	}
@@ -280,14 +273,14 @@ func TestFullStackDemoRepository(t *testing.T) {
 		status Status
 		detail string // substring that must appear in the findings
 	}{
-		{"ana/member-discount", "ben/member-quote", StatusBehavior, "duplicate"},
+		{"ana/member-discount", "ben/member-quote", StatusBehavior, "applies it twice"},
 		{"cara/winter-hours", "dev/floodlights", StatusTest, "last slot of the day is floodlit"},
 		{"dev/floodlights", "eve/rename-is-open", StatusBuild, "does not provide an export named 'isOpen'"},
 		{"eve/rename-is-open", "finn/availability-api", StatusBuild, "availability.ts"},
 		{"gil/member-phone", "hana/sms-reminders", StatusSchema, "duplicate column name: phone"},
 		{"gil/member-phone", "hana/sms-reminders", StatusSchema, "defines field \"phone\" twice"},
 		{"ivan/full-name", "jo/member-search", StatusSchema, "no such column"},
-		{"ivan/full-name", "jo/member-search", StatusSchema, "src/lib/search.ts uses Member.name"},
+		{"ivan/full-name", "jo/member-search", StatusSchema, "src/lib/search.ts: uses Member.name"},
 		{"cara/winter-hours", "eve/rename-is-open", StatusClean, ""}, // a pure rename is not a conflict
 		{"cara/winter-hours", "finn/availability-api", StatusDivergent, "openHours"},
 		{"gil/member-phone", "ivan/full-name", StatusIndep, ""},
@@ -308,5 +301,45 @@ func TestFullStackDemoRepository(t *testing.T) {
 		if w.detail != "" && !strings.Contains(sb.String(), w.detail) {
 			t.Errorf("%s × %s: report lacks %q\n%s", w.a, w.b, w.detail, sb.String())
 		}
+	}
+}
+
+// Parallel analysis must give exactly the sequential results.
+func TestParallelMatchesSequential(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end")
+	}
+	repo := filepath.Join(t.TempDir(), "club")
+	if out, err := exec.Command("go", "run", "./cmd/mkdemo", "-stack", "fullstack", repo).CombinedOutput(); err != nil {
+		t.Fatalf("mkdemo: %v\n%s", err, out)
+	}
+	branches := []string{"ana/member-discount", "ben/member-quote", "cara/winter-hours", "dev/floodlights", "eve/rename-is-open", "gil/member-phone", "hana/sms-reminders"}
+	var pairs [][2]string
+	for i := range branches {
+		for j := i + 1; j < len(branches); j++ {
+			pairs = append(pairs, [2]string{branches[i], branches[j]})
+		}
+	}
+	summarise := func(workers int) []string {
+		ws, err := NewWorkspace(Git{Dir: repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.Close()
+		opt := DefaultOptions()
+		opt.Workers = workers
+		rs, err := NewAnalyzer(ws, opt).RunPairs(pairs, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range rs {
+			out = append(out, r.Left+"×"+r.Right+"="+string(r.Status)+":"+r.Headline())
+		}
+		return out
+	}
+	seq, par := summarise(1), summarise(4)
+	if strings.Join(seq, "\n") != strings.Join(par, "\n") {
+		t.Fatalf("parallel differs from sequential:\nseq:\n%s\npar:\n%s", strings.Join(seq, "\n"), strings.Join(par, "\n"))
 	}
 }

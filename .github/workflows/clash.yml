@@ -1,0 +1,28 @@
+# Runs Clash on every pull request as soon as it is opened, and again on
+# every push: this PR is merged in memory with every other open PR and the
+# result is posted as a comment and in the job summary.
+#
+# `uses: ./` runs the action from this pull request's own checkout, so a PR
+# that changes Clash is checked by its own new code.
+name: clash
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: clash-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  clash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./

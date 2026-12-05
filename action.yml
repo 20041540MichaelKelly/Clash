@@ -1,8 +1,8 @@
 name: Clash cross-PR merge check
 description: >
   Merges this pull request with every other open pull request in memory and
-  reports pairs that break together (build, tests or behaviour), even though
-  each is green on its own.
+  reports pairs that break together (build, database, tests or behaviour),
+  even though each passes on its own.
 branding:
   icon: git-merge
   color: red
@@ -11,10 +11,13 @@ inputs:
     description: Token used to list open pull requests and post the comment
     default: ${{ github.token }}
   base:
-    description: Base branch the pull requests target
-    default: main
+    description: Base branch the pull requests target (defaults to this PR's base)
+    default: ""
   fail-on-conflict:
     description: Fail the check when a definite breakage is found
+    default: "true"
+  comment:
+    description: Post (and keep updating) one comment on the pull request
     default: "true"
   include-drafts:
     description: Also compare against draft pull requests
@@ -22,46 +25,114 @@ inputs:
   include-bots:
     description: Also compare against bot pull requests (Dependabot, Renovate)
     default: "false"
+  args:
+    description: Extra command-line flags for clash, e.g. "-exclude staging -inputs 100"
+    default: ""
+outputs:
+  result:
+    description: "breaks, review or clean"
+    value: ${{ steps.run.outputs.result }}
 runs:
   using: composite
   steps:
     - uses: actions/setup-go@v5
       with:
         go-version: stable
+        cache: false
     - uses: actions/setup-node@v4
       with:
-        node-version: 22   # built-in TypeScript stripping and node:sqlite
-    - name: Fetch open pull request heads
+        node-version: 22 # built-in TypeScript stripping and node:sqlite
+
+    # Build the Clash that ships with this action version (not @latest), so
+    # a change to Clash is checked by its own code.
+    - name: Build clash
+      shell: bash
+      run: cd "$GITHUB_ACTION_PATH" && go build -o "$RUNNER_TEMP/clash" ./cmd/clash
+
+    - name: Fetch open pull requests
+      id: fetch
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        SELF: ${{ github.event.pull_request.number }}
+        BASE: ${{ inputs.base || github.event.pull_request.base.ref }}
       run: |
-        git fetch --no-tags origin "+refs/heads/${{ inputs.base }}:refs/remotes/origin/${{ inputs.base }}"
-        SELF="${{ github.event.pull_request.number }}"
+        if [ -z "$SELF" ]; then
+          echo "::warning::Clash runs on pull_request events; nothing to check."
+          echo "count=0" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # Merge bases need history.
+        if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+          git fetch --quiet --unshallow --no-tags origin || true
+        fi
+        git fetch --quiet --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
         FILTER='.[]'
         if [ "${{ inputs.include-drafts }}" != "true" ]; then FILTER="$FILTER | select(.isDraft | not)"; fi
         if [ "${{ inputs.include-bots }}" != "true" ]; then FILTER="$FILTER | select(.author.is_bot | not)"; fi
         BRANCHES=""
-        for n in $( (echo "$SELF"; gh pr list --base "${{ inputs.base }}" --state open --limit 200 \
+        COUNT=0
+        for n in $( (echo "$SELF"; gh pr list --base "$BASE" --state open --limit 200 \
               --json number,isDraft,author --jq "$FILTER | .number") | sort -un); do
-          git fetch --no-tags origin "+refs/pull/$n/head:refs/clash/pr-$n"
+          git fetch --quiet --no-tags origin "+refs/pull/$n/head:refs/clash/pr-$n"
           BRANCHES="$BRANCHES refs/clash/pr-$n"
+          COUNT=$((COUNT + 1))
         done
-        echo "CLASH_BRANCHES=$BRANCHES" >> "$GITHUB_ENV"
+        echo "branches=$BRANCHES" >> "$GITHUB_OUTPUT"
+        echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+
     - name: Run clash
+      id: run
       shell: bash
+      env:
+        SELF: ${{ github.event.pull_request.number }}
+        BRANCHES: ${{ steps.fetch.outputs.branches }}
+        COUNT: ${{ steps.fetch.outputs.count }}
       run: |
-        go install github.com/20041540MichaelKelly/clash/cmd/clash@latest
-        set +e
-        clash -repo . -focus "refs/clash/pr-${{ github.event.pull_request.number }}" \
-          -format markdown $CLASH_BRANCHES > clash-report.md
-        echo "CLASH_EXIT=$?" >> "$GITHUB_ENV"
+        if [ "${COUNT:-0}" -lt 2 ]; then
+          printf '<!-- clash -->\n### 🔀 Clash\n\nNo other open pull requests to check against yet. ✅\n' > clash-report.md
+          echo "result=clean" >> "$GITHUB_OUTPUT"
+          echo "exit=0" >> "$GITHUB_OUTPUT"
+        else
+          set +e
+          # shellcheck disable=SC2086
+          "$RUNNER_TEMP/clash" -repo . -focus "refs/clash/pr-$SELF" -format markdown ${{ inputs.args }} $BRANCHES > clash-report.md
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          case $code in
+            0) if grep -q "needs a second look\|need a second look" clash-report.md; then r=review; else r=clean; fi ;;
+            1) r=breaks ;;
+            *) r=error; echo "::warning::Clash could not finish (exit $code); see the log above." ;;
+          esac
+          echo "result=$r" >> "$GITHUB_OUTPUT"
+        fi
+        cat clash-report.md >> "$GITHUB_STEP_SUMMARY"
+
+    # One comment per PR, found by its marker and updated on every push.
+    # Fork PRs get a read-only token, so this step may be skipped; the job
+    # summary above still has the full report.
     - name: Comment on the pull request
+      if: inputs.comment == 'true' && steps.fetch.outputs.count != '0'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
-      run: gh pr comment "${{ github.event.pull_request.number }}" --body-file clash-report.md --edit-last || gh pr comment "${{ github.event.pull_request.number }}" --body-file clash-report.md
+        SELF: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        id=$(gh api "repos/$REPO/issues/$SELF/comments" --paginate \
+          --jq '.[] | select(.body | contains("<!-- clash -->")) | .id' 2>/dev/null | tail -n 1) || true
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@clash-report.md >/dev/null \
+            || echo "::notice::Could not update the Clash comment (read-only token?)."
+        else
+          gh pr comment "$SELF" --body-file clash-report.md \
+            || echo "::notice::Could not post a comment (read-only token?). See the job summary."
+        fi
+
     - name: Gate
-      if: inputs.fail-on-conflict == 'true'
+      if: inputs.fail-on-conflict == 'true' && steps.run.outputs.exit == '1'
       shell: bash
-      run: test "$CLASH_EXIT" != "1"
+      run: |
+        echo "::error::This PR breaks when merged with another open PR. See the Clash report in the job summary."
+        exit 1

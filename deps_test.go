@@ -117,8 +117,8 @@ func TestLockfileConflictsDoNotHideRealBugs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Status != StatusBehavior || len(r.Behavior) == 0 || r.Behavior[0].Kind != KindDuplicate {
-		t.Fatalf("status %s, behaviour %+v, notes %v", r.Status, r.Behavior, r.Notes)
+	if b := r.Of(LayerBehaviour); r.Status != StatusBehavior || len(b) == 0 || b[0].Kind != KindDuplicate {
+		t.Fatalf("status %s, findings %+v, notes %v", r.Status, r.Findings, r.Notes)
 	}
 	if !contains(r.AutoResolved, "yarn.lock") || !contains(r.AutoResolved, "package.json") {
 		t.Errorf("auto-resolved = %v", r.AutoResolved)

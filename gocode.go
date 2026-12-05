@@ -345,7 +345,8 @@ func (s *Symbol) bodyFingerprint() string {
 	return s.Signature() + buf.String()
 }
 
-// Renames detects functions a branch renamed without changing them: the new
+// Renames detects functions a branch renamed or moved without changing
+// them (refactorings, which cannot interfere: see RefFilter, 2025). The new
 // key maps to the old one.
 func Renames(base, side *Code) map[string]string {
 	out := map[string]string{}
@@ -358,8 +359,12 @@ func Renames(base, side *Code) map[string]string {
 			continue
 		}
 		for ok, old := range base.Symbols {
-			if _, still := side.Symbols[ok]; still || old.Kind != s.Kind || old.Lang != s.Lang ||
-				old.File != s.File || old.Pkg != s.Pkg || old.TSSig != s.TSSig {
+			if _, still := side.Symbols[ok]; still || old.Kind != s.Kind || old.Lang != s.Lang || old.TSSig != s.TSSig {
+				continue
+			}
+			// Go probes run per package, so a Go function must stay in its
+			// package; a TS/JS function may also move to another file.
+			if s.Lang != "ts" && old.Pkg != s.Pkg {
 				continue
 			}
 			if old.bodyFingerprint() == fp {

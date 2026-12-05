@@ -3,3 +3,4 @@
 *.test
 .clash/
 .clash-probe-out
+clash-report.md
