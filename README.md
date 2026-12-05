@@ -149,13 +149,37 @@ Clash handles them so they don't hide the real problems:
 ## Using it on a team
 
 - **GitHub Action** (`action.yml`): on each PR, pairs it with every other open
-  PR and posts or updates one comment. Set `fail-on-conflict` to block merges
+  PR, writes the report to the job summary and keeps one comment up to date.
+  Add it with the workflow below. Set `fail-on-conflict` to block merges
   on definite breakages; review findings never block.
 - **Release sweep:** `clash -all` before cutting a release shows which PRs can go
   in any order.
 - **Nightly:** run on a schedule and post the grid to Slack.
 - PR mode (`-focus`) checks one PR against N others (N merges), so it stays fast
-  in CI. `-all` is N×(N−1)/2 merges.
+  in CI. `-all` is N×(N−1)/2 merges. Pairs run in parallel (`-j`, default
+  half the CPUs, up to 4).
+
+```yaml
+# .github/workflows/clash.yml
+name: clash
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  clash:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: 20041540MichaelKelly/Clash@main
+        # with:
+        #   fail-on-conflict: "true"   # block merging on definite breakages
+        #   args: "-exclude staging"
+```
 
 ## Limits (prototype)
 
@@ -174,19 +198,49 @@ Clash handles them so they don't hide the real problems:
   but silence is not a guarantee.
 - Side effects (network, files, global state) are not modelled.
 
+## Architecture
+
+```
+                 ┌──────────────── for each pair of open branches (in parallel, -j) ───────────────┐
+ open PRs ──▶  git merge-tree ──▶ build ──▶ database ──▶ tests ──▶ behaviour ──▶ findings ──▶ report
+              (in memory;         compile    replay       run each   probe functions   one shape:   grid, PR
+               lockfiles and      or load    migrations   suite on   both changes      layer,       comment,
+               package.json       every      in SQLite,   branch     reach, on base/   severity,    job summary,
+               auto-resolved)     module     Prisma       and merge  left/right/merge  title,       JSON
+                                             checks                  and Judge         evidence
+                 └───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **One result type.** Every check returns `Finding`s (layer, severity,
+  title, where, evidence). Severity is `break` (fails the check), `review`
+  (a person should confirm) or `info`. The pair's status is derived from its
+  findings in one place.
+- **One interface per language.** `Language` (`language.go`) has `Build`,
+  `Tests`, `Probe` and `Run`; Go and TypeScript are two small adapters.
+  Adding a language means writing one more.
+- **Shared, cached work.** The `Analyzer` builds, tests and probes each
+  commit once, however many pairs it appears in, and is safe to use from
+  several workers. Each checkout is locked while something writes into it.
+
+The research this is built on, and the design decision each paper led to,
+is in [docs/RESEARCH.md](docs/RESEARCH.md).
+
 ## Prior work
 
+- **Crystal** (Brun et al., FSE 2011; TSE 2013): speculative merging,
+  building and testing of developers' repositories in the background. Clash
+  is the same idea in CI, on pull requests.
+- **SafeMerge** (Sousa, Dillig & Lahiri, OOPSLA 2018) and
+  **Horwitz–Prins–Reps** (TOPLAS 1989): the definition of semantic
+  conflict-freedom that Clash's judge checks on concrete inputs.
 - **SAM / SMAT** (Da Silva, Borba et al.; arXiv 2310.02395, 2507.06762): test
-  generation for semantic merge conflicts in Java, as research tools run on
-  one merge scenario at a time.
-- **Horwitz–Prins–Reps** (TOPLAS 1989): the definition of a semantically
-  correct merge.
-- **Merge queues** (GitHub, Mergify, Bors): test the next merge, one at a time,
-  after approval.
-
-Clash applies these ideas to every pair of open PRs, before merge, across
-Go, TypeScript and database migrations, with triage tuned so that people trust
-the grid.
+  generation for semantic merge conflicts in Java.
+- **RefFilter** (2025): refactorings are not interference; Clash's rename
+  and move detection.
+- **Spork, LastMerge, Mergiraf**: structured merge, the idea behind Clash's
+  lockfile and `package.json` resolution.
+- **Merge queues** (GitHub, Mergify, Bors): test the next merge, one at a
+  time, after approval.
 
 ## Website
 
@@ -197,17 +251,22 @@ deploys to Cloudflare as a Worker with static assets (`wrangler.jsonc`):
 ## Layout
 
 ```
-git.go       in-memory merges (git merge-tree), checkouts via git archive
-gocode.go    Go declarations, call graph, rename detection, ParseRepo
-ts.go        TypeScript/JavaScript lexer, declarations, imports, references
-tsprobe.go   TS input generation from parameter types; Node probe runner
-node.go      Node helpers: resolver hook, probe runner, load check, TAP tests, SQLite runner
-probe.go     Go input generation and probe tests
-sql.go       migration discovery, replay, three-way schema judge, Prisma checks
-analyze.go   per-pair pipeline (text → build → database → tests → behaviour)
-report.go    grid, details, markdown PR comment
-action.yml   GitHub Action
-cmd/clash    CLI          cmd/mkdemo   both demo repositories
+finding.go    Finding, Severity, Layer, PairReport and status
+pipeline.go   AnalyzePair: merge, then the build → database → tests → behaviour checks
+analyzer.go   shared, thread-safe caches and the parallel pair runner
+language.go   Language interface; Go and TypeScript adapters
+judge.go      semantic conflict-freedom on generated inputs
+git.go        in-memory merges, lockfile/package.json resolution, checkouts
+jsonmerge.go  three-way JSON merge
+gocode.go     Go declarations, call graph, rename detection, ParseRepo
+ts.go         TypeScript/JavaScript lexer, declarations, imports, references
+probe.go      Go input generation and probe tests
+tsprobe.go    TypeScript input generation; Node probe runner
+node.go       Node helpers: resolver hook, probe runner, load check, TAP, SQLite
+sql.go        migrations: discovery, replay, three-way schema check, Prisma
+report.go     grid, terminal details, PR comment / job summary
+action.yml    GitHub Action      .github/workflows/clash.yml  runs it on every PR
+cmd/clash     CLI                cmd/mkdemo                   demo repositories
 ```
 
 ## License

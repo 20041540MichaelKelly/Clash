@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Git runs git commands against one repository.
@@ -220,7 +221,15 @@ func (g Git) Subject(ref string) string {
 type Workspace struct {
 	Git  Git
 	Root string
-	dirs map[string]string
+
+	mu    sync.Mutex
+	dirs  memo[checkout]
+	locks map[string]*sync.Mutex
+}
+
+type checkout struct {
+	dir string
+	err error
 }
 
 func NewWorkspace(g Git) (*Workspace, error) {
@@ -228,19 +237,30 @@ func NewWorkspace(g Git) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Workspace{Git: g, Root: root, dirs: map[string]string{}}, nil
+	return &Workspace{Git: g, Root: root, locks: map[string]*sync.Mutex{}}, nil
 }
 
+// Dir returns a checkout of a commit, creating it once.
 func (w *Workspace) Dir(commit string) (string, error) {
-	if d, ok := w.dirs[commit]; ok {
-		return d, nil
+	c := w.dirs.get(commit, func() checkout {
+		d := filepath.Join(w.Root, commit[:12])
+		return checkout{d, w.Git.Checkout(commit, d)}
+	})
+	return c.dir, c.err
+}
+
+// Lock serialises work that writes into a checkout (probe files, helper
+// scripts, test runs). Different checkouts are worked on in parallel.
+func (w *Workspace) Lock(dir string) (unlock func()) {
+	w.mu.Lock()
+	l := w.locks[dir]
+	if l == nil {
+		l = &sync.Mutex{}
+		w.locks[dir] = l
 	}
-	d := filepath.Join(w.Root, commit[:12])
-	if err := w.Git.Checkout(commit, d); err != nil {
-		return "", err
-	}
-	w.dirs[commit] = d
-	return d, nil
+	w.mu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 func (w *Workspace) Close() { os.RemoveAll(w.Root) }

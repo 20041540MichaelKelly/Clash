@@ -85,12 +85,29 @@ func ApplyMigrations(workDir string, migs []Migration) (SchemaState, error) {
 	return st, err
 }
 
-// SchemaFinding is a database-level problem with a pair of branches.
-type SchemaFinding struct {
-	Kind   string `json:"kind"`
-	Severe bool   `json:"severe"`
-	Set    string `json:"set"`
-	Detail string `json:"detail"`
+var dbTitles = map[string]string{
+	"note":                 "database checks skipped: a branch's migrations fail on their own",
+	"migration-fails":      "a migration fails after merging",
+	"deploy-order":         "works on a fresh database, fails in one deploy order",
+	"order-dependent":      "the final schema depends on which branch deploys first",
+	"schema-unexpected":    "the schema changes in ways neither branch made",
+	"schema-lost":          "a branch's schema change is lost",
+	"schema-divergent":     "both branches change the same schema object differently",
+	"prisma-invalid":       "schema.prisma is invalid after merging",
+	"prisma-drift":         "schema.prisma and the migrations disagree after merging",
+	"prisma-field-removed": "code uses a Prisma field the other branch removed",
+}
+
+// dbFinding builds a database finding; severe ones break the merge.
+func dbFinding(kind string, severe bool, where, detail string) Finding {
+	sev := Review
+	switch {
+	case kind == "note":
+		sev = Info
+	case severe:
+		sev = Break
+	}
+	return Finding{Layer: LayerDatabase, Severity: sev, Kind: kind, Where: where, Title: dbTitles[kind], Detail: detail}
 }
 
 func migIDs(ms []Migration) map[string]string {
@@ -120,9 +137,29 @@ func idList(ms []Migration) string {
 	return strings.Join(ids, ", ")
 }
 
-// AnalyzeSchema checks migrations and Prisma schemas for one pair.
-func (a *Analyzer) AnalyzeSchema(baseDir, leftDir, rightDir, mergeDir, left, right string) []SchemaFinding {
-	var out []SchemaFinding
+// replay applies migrations in a scratch database, once per distinct list.
+// The runner lives in the merge checkout, which is locked while it runs.
+func (a *Analyzer) replay(workDir string, ms []Migration) SchemaState {
+	key := idList(ms)
+	for _, m := range ms {
+		key += "\x00" + m.SQL
+	}
+	return a.schemas.get(key, func() SchemaState {
+		unlock := a.WS.Lock(workDir)
+		defer unlock()
+		st, err := ApplyMigrations(workDir, ms)
+		if err != nil {
+			st = SchemaState{FailedAt: "(runner)", Error: err.Error()}
+		}
+		return st
+	})
+}
+
+// analyzeSchema checks migrations and Prisma schemas for one pair.
+func (a *Analyzer) analyzeSchema(p *pair) []Finding {
+	baseDir, leftDir, rightDir, mergeDir := p.base.dir, p.left.dir, p.right.dir, p.merge.dir
+	left, right := p.report.Left, p.report.Right
+	var out []Finding
 	bS, lS, rS, mS := FindMigrations(baseDir), FindMigrations(leftDir), FindMigrations(rightDir), FindMigrations(mergeDir)
 	sets := map[string]bool{}
 	for k := range lS {
@@ -137,24 +174,10 @@ func (a *Analyzer) AnalyzeSchema(baseDir, leftDir, rightDir, mergeDir, left, rig
 		if len(newL) == 0 || len(newR) == 0 {
 			continue // only one branch touches the database: nothing to clash
 		}
-		apply := func(ms []Migration) SchemaState {
-			key := set + "\x00" + idList(ms)
-			for _, m := range ms {
-				key += "\x00" + m.SQL
-			}
-			if st, ok := a.schemaCache[key]; ok {
-				return st
-			}
-			st, err := ApplyMigrations(mergeDir, ms)
-			if err != nil {
-				st = SchemaState{FailedAt: "(runner)", Error: err.Error()}
-			}
-			a.schemaCache[key] = st
-			return st
-		}
+		apply := func(ms []Migration) SchemaState { return a.replay(mergeDir, ms) }
 		sB, sL, sR, sM := apply(B), apply(L), apply(R), apply(M)
 		if sL.Failed() || sR.Failed() || sB.Failed() {
-			out = append(out, SchemaFinding{"note", false, set, "a branch's migrations fail on their own; database checks skipped"})
+			out = append(out, dbFinding("note", false, set, "a branch's migrations fail on their own; database checks skipped"))
 			continue
 		}
 		side := func(id string) string {
@@ -171,9 +194,9 @@ func (a *Analyzer) AnalyzeSchema(baseDir, leftDir, rightDir, mergeDir, left, rig
 			return "main"
 		}
 		if sM.Failed() {
-			out = append(out, SchemaFinding{"migration-fails", true, set, fmt.Sprintf(
-				"after merging, migration %s (from %s) fails: %s\n  at: %s",
-				sM.FailedAt, side(sM.FailedAt), sM.Error, sM.Statement)})
+			f := dbFinding("migration-fails", true, sM.FailedAt, fmt.Sprintf("from %s\nerror: %s\nat: %s", side(sM.FailedAt), sqlError(sM.Error), sM.Statement))
+			f.Title = "migration fails after merging: " + sqlError(sM.Error)
+			out = append(out, f)
 			continue
 		}
 		// Real deployments apply migrations in merge order, not file order.
@@ -185,15 +208,15 @@ func (a *Analyzer) AnalyzeSchema(baseDir, leftDir, rightDir, mergeDir, left, rig
 			first, then string
 		}{{sLR, left, right}, {sRL, right, left}} {
 			if o.st.Failed() {
-				out = append(out, SchemaFinding{"deploy-order", true, set, fmt.Sprintf(
+				out = append(out, dbFinding("deploy-order", true, set, fmt.Sprintf(
 					"works on a fresh database, but breaks production if %s is deployed before %s: migration %s fails: %s",
-					short(o.first), short(o.then), o.st.FailedAt, o.st.Error)})
+					short(o.first), short(o.then), o.st.FailedAt, o.st.Error)))
 			}
 		}
 		if !sLR.Failed() && !sRL.Failed() {
 			if diff := diffObjects(sLR.Objects, sRL.Objects); len(diff) > 0 {
-				out = append(out, SchemaFinding{"order-dependent", false, set,
-					"final schema depends on which branch deploys first: " + strings.Join(diff, "; ")})
+				out = append(out, dbFinding("order-dependent", false, set,
+					"final schema depends on which branch deploys first: "+strings.Join(diff, "; ")))
 			}
 		}
 		out = append(out, judgeSchema(set, sB.Objects, sL.Objects, sR.Objects, sM.Objects)...)
@@ -222,6 +245,14 @@ func diffObjects(a, b map[string]string) []string {
 	return out
 }
 
+// sqlError trims SQLite's hints from an error message.
+func sqlError(e string) string {
+	if i := strings.Index(e, " - should this be"); i > 0 {
+		e = e[:i]
+	}
+	return e
+}
+
 func orNone(s string) string {
 	if s == "" {
 		return "absent"
@@ -230,30 +261,30 @@ func orNone(s string) string {
 }
 
 // judgeSchema applies the three-way merge rule to schema objects.
-func judgeSchema(set string, b, l, r, m map[string]string) []SchemaFinding {
+func judgeSchema(set string, b, l, r, m map[string]string) []Finding {
 	keys := map[string]bool{}
 	for _, mm := range []map[string]string{b, l, r, m} {
 		for k := range mm {
 			keys[k] = true
 		}
 	}
-	var out []SchemaFinding
+	var out []Finding
 	for _, k := range sortedKeys(keys) {
 		bv, lv, rv, mv := b[k], l[k], r[k], m[k]
 		lc, rc := lv != bv, rv != bv
 		switch {
 		case !lc && !rc && mv != bv:
-			out = append(out, SchemaFinding{"schema-unexpected", true, set, fmt.Sprintf("%s changes in the merge though neither branch changes it (%s → %s)", k, orNone(bv), orNone(mv))})
+			out = append(out, dbFinding("schema-unexpected", true, set, fmt.Sprintf("%s changes in the merge though neither branch changes it (%s → %s)", k, orNone(bv), orNone(mv))))
 		case lc != rc:
 			want := lv
 			if rc {
 				want = rv
 			}
 			if mv != want {
-				out = append(out, SchemaFinding{"schema-lost", true, set, fmt.Sprintf("%s: a branch sets it to %s but the merged database has %s", k, orNone(want), orNone(mv))})
+				out = append(out, dbFinding("schema-lost", true, set, fmt.Sprintf("%s: a branch sets it to %s but the merged database has %s", k, orNone(want), orNone(mv))))
 			}
 		case lc && rc && lv != rv:
-			out = append(out, SchemaFinding{"schema-divergent", false, set, fmt.Sprintf("both branches change %s differently (%s vs %s); merged database has %s", k, orNone(lv), orNone(rv), orNone(mv))})
+			out = append(out, dbFinding("schema-divergent", false, set, fmt.Sprintf("both branches change %s differently (%s vs %s); merged database has %s", k, orNone(lv), orNone(rv), orNone(mv))))
 		}
 	}
 	return out
@@ -416,7 +447,7 @@ func prismaDrift(models map[string]*prismaModel, objs map[string]string) map[str
 	return out
 }
 
-func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *Analyzer) []SchemaFinding {
+func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *Analyzer) []Finding {
 	path, mModels := readPrisma(mergeDir)
 	if path == "" {
 		return nil
@@ -424,15 +455,16 @@ func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *A
 	_, bModels := readPrisma(baseDir)
 	_, lModels := readPrisma(leftDir)
 	_, rModels := readPrisma(rightDir)
-	var out []SchemaFinding
+	var out []Finding
 
 	// 1. The merged schema.prisma must still be valid.
 	for _, name := range sortedKeys(mModels) {
 		m := mModels[name]
 		for _, d := range m.dupes {
 			if (lModels[name] == nil || !contains(lModels[name].dupes, d)) && (rModels[name] == nil || !contains(rModels[name].dupes, d)) {
-				out = append(out, SchemaFinding{"prisma-invalid", true, path, fmt.Sprintf(
-					"merged %s defines field %q twice in model %s; `prisma generate` and `prisma migrate` will refuse it", path, d, name)})
+				f := dbFinding("prisma-invalid", true, path, "`prisma generate` and `prisma migrate` will refuse the merged schema")
+				f.Title = fmt.Sprintf("model %s defines field %q twice after merging", name, d)
+				out = append(out, f)
 			}
 		}
 	}
@@ -442,18 +474,10 @@ func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *A
 		sets := FindMigrations(dir)
 		for set, ms := range sets {
 			if strings.Contains(set, "prisma") {
-				key := "prisma\x00" + idList(ms)
-				for _, m := range ms {
-					key += "\x00" + m.SQL
-				}
-				if st, ok := a.schemaCache[key]; ok {
-					return st.Objects
-				}
-				st, err := ApplyMigrations(mergeDir, ms)
-				if err != nil || st.Failed() {
+				st := a.replay(mergeDir, ms)
+				if st.Failed() {
 					return nil
 				}
-				a.schemaCache[key] = st
 				return st.Objects
 			}
 		}
@@ -464,7 +488,7 @@ func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *A
 		md, ld, rd := prismaDrift(mModels, mo), prismaDrift(lModels, lo), prismaDrift(rModels, ro)
 		for _, d := range sortedKeys(md) {
 			if !ld[d] && !rd[d] {
-				out = append(out, SchemaFinding{"prisma-drift", true, path, "after merging, schema.prisma and the migrations disagree: " + d})
+				out = append(out, dbFinding("prisma-drift", true, path, "after merging, schema.prisma and the migrations disagree: "+d))
 			}
 		}
 	}
@@ -494,9 +518,10 @@ func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *A
 		if lModels[model] != nil && lModels[model].fields[field] != "" {
 			remover = short(right)
 		}
-		out = append(out, SchemaFinding{"prisma-field-removed", true, path, fmt.Sprintf(
-			"%s uses %s.%s, which %s removes or renames; this compiles on each branch but not after the merge",
-			strings.Join(uses[k], ", "), model, field, remover)})
+		f := dbFinding("prisma-field-removed", true, strings.Join(uses[k], ", "),
+			"this compiles on each branch, but not after the merge")
+		f.Title = fmt.Sprintf("uses %s.%s, which %s removes or renames", model, field, remover)
+		out = append(out, f)
 	}
 	return out
 }

@@ -3,6 +3,7 @@ package clash
 import (
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -35,28 +36,47 @@ func (s Status) Icon() string {
 	return string(s)
 }
 
-// Severe reports a breakage Clash found that a normal git merge would not
-// show. Plain git conflicts are reported but are not Clash findings: GitHub
-// already flags them, and they are resolved by hand anyway.
-func (s Status) Severe() bool { return s != StatusText && s.Rank() <= StatusBehavior.Rank() }
-
-// displayName turns "..Total" (root package) into "Total".
-func displayName(key string) string {
-	if strings.HasPrefix(key, "ts:") {
-		f, n := splitTSKey(key)
-		return f + " › " + n
+// verdict is the short label used in PR comments.
+func (s Status) verdict() string {
+	switch {
+	case s.Severe():
+		return "✖ Breaks"
+	case s == StatusDivergent:
+		return "⚠ Check"
+	case s == StatusText:
+		return "⊘ Git conflict"
+	case s == StatusClean:
+		return "✓ Safe"
 	}
-	if strings.HasPrefix(key, "..") {
-		return key[2:]
-	}
-	return key
+	return "· Independent"
 }
 
+var prRef = regexp.MustCompile(`(?:^|/)pr-(\d+)$`)
+
+// short names a branch the way people say it: "#12" for a pull request ref,
+// otherwise the branch name without its owner prefix.
 func short(b string) string {
+	if m := prRef.FindStringSubmatch(b); m != nil {
+		return "#" + m[1]
+	}
+	b = strings.TrimPrefix(strings.TrimPrefix(b, "refs/heads/"), "origin/")
 	if i := strings.Index(b, "/"); i >= 0 && i < len(b)-1 {
 		return b[i+1:]
 	}
 	return b
+}
+
+// displayName turns "..Total" (root Go package) and "ts:file#fn" keys into
+// readable names.
+func displayName(key string) string {
+	if strings.HasPrefix(key, "ts:") {
+		f, n := splitTSKey(key)
+		return n + "() in " + f
+	}
+	if strings.HasPrefix(key, "..") {
+		return key[2:] + "()"
+	}
+	return key + "()"
 }
 
 func (r *Run) find(a, b string) *PairReport {
@@ -68,14 +88,32 @@ func (r *Run) find(a, b string) *PairReport {
 	return nil
 }
 
-// sortedPairs lists the worst pairs first.
 func (r *Run) sortedPairs() []*PairReport {
 	ps := append([]*PairReport(nil), r.Pairs...)
 	sort.SliceStable(ps, func(i, j int) bool { return ps[i].Status.Rank() < ps[j].Status.Rank() })
 	return ps
 }
 
-// WriteText prints a terminal report: a matrix, then details.
+// counts tallies pairs: breaks, review, git conflicts, safe.
+func counts(ps []*PairReport) (breaks, review, git, safe int) {
+	for _, p := range ps {
+		switch {
+		case p.Status.Severe():
+			breaks++
+		case p.Status == StatusDivergent:
+			review++
+		case p.Status == StatusText:
+			git++
+		default:
+			safe++
+		}
+	}
+	return
+}
+
+// ---------------------------------------------------------------- text ----
+
+// WriteText prints a terminal report: the grid, then each finding.
 func (r *Run) WriteText(w io.Writer) {
 	fmt.Fprintf(w, "clash: %d branches, %d pairs merged in memory\n\n", len(r.Branches), len(r.Pairs))
 	width := 12
@@ -102,137 +140,93 @@ func (r *Run) WriteText(w io.Writer) {
 		}
 		fmt.Fprintln(w)
 	}
-	fmt.Fprintln(w, "\n✖ = merges cleanly but breaks   ⚠ = changes interact, a human should confirm   ✓ = interacting, verified safe")
-	fmt.Fprintln(w, "· = never meet   ⊘ = ordinary git conflict (GitHub shows these; Clash checks what's underneath once they're fixed)")
+	fmt.Fprintln(w, "\n✖ merges cleanly but breaks   ⚠ changes interact, confirm   ✓ checked, safe   · never meet   ⊘ ordinary git conflict")
 
 	var gitPairs []string
 	for _, p := range r.sortedPairs() {
-		if p.Status == StatusText {
-			gitPairs = append(gitPairs, fmt.Sprintf("  %s × %s: %s", short(p.Left), short(p.Right), strings.Join(p.TextConflicts, ", ")))
+		switch p.Status {
+		case StatusText:
+			gitPairs = append(gitPairs, fmt.Sprintf("  %s × %s: %s", short(p.Left), short(p.Right), p.Findings[0].Where))
+			continue
+		case StatusClean, StatusIndep:
 			continue
 		}
-		if p.Status == StatusClean || p.Status == StatusIndep {
-			continue
-		}
-		fmt.Fprintf(w, "\n%s\n%s  ×  %s   [%s]\n", strings.Repeat("─", 72), p.Left, p.Right, p.Status)
-		fmt.Fprintf(w, "  %q  ×  %q\n", p.LeftTitle, p.RightTitle)
-		writePairBody(w, p, false)
+		fmt.Fprintf(w, "\n%s\n%s × %s\n  “%s” × “%s”\n", strings.Repeat("─", 72), p.Left, p.Right, p.LeftTitle, p.RightTitle)
+		writeFindingsText(w, p)
 	}
 	if len(gitPairs) > 0 {
-		fmt.Fprintf(w, "\n%s\nOrdinary git conflicts (fix by hand; listed for completeness):\n%s\n", strings.Repeat("─", 72), strings.Join(gitPairs, "\n"))
+		fmt.Fprintf(w, "\n%s\nOrdinary git conflicts (fix by hand, then Clash checks what's underneath):\n%s\n", strings.Repeat("─", 72), strings.Join(gitPairs, "\n"))
 	}
-	clean, git, deps, found := 0, 0, 0, 0
-	for _, p := range r.Pairs {
-		switch {
-		case p.Status == StatusClean || p.Status == StatusIndep:
-			clean++
-		case p.Status == StatusText:
-			git++
-		default:
-			found++
-		}
-		if len(p.AutoResolved) > 0 {
-			deps++
-		}
-	}
-	fmt.Fprintf(w, "\nSummary: %d breakages or review items git would not show, %d ordinary git conflicts, %d pairs safe.\n", found, git, clean)
-	if deps > 0 {
-		fmt.Fprintf(w, "%d pairs only clashed in lockfiles or package.json; Clash resolved those automatically and checked the code underneath. Regenerate the lockfile after merging.\n", deps)
+	breaks, review, git, safe := counts(r.Pairs)
+	fmt.Fprintf(w, "\n%d break, %d to review, %d git conflicts, %d safe.\n", breaks, review, git, safe)
+	if n := autoResolvedPairs(r.Pairs); n > 0 {
+		fmt.Fprintf(w, "%d pairs also clash in lockfiles or package.json; Clash resolved those to check the code. Regenerate the lockfile after merging.\n", n)
 	}
 }
 
-func writePairBody(w io.Writer, p *PairReport, md bool) {
-	code := func(s string) string {
-		if md {
-			return "`" + s + "`"
+func autoResolvedPairs(ps []*PairReport) int {
+	n := 0
+	for _, p := range ps {
+		if len(p.AutoResolved) > 0 {
+			n++
 		}
-		return s
 	}
-	ind := "  "
-	if md {
-		ind = ""
+	return n
+}
+
+func mark(s Severity) string {
+	switch s {
+	case Break:
+		return "✖"
+	case Review:
+		return "⚠"
 	}
-	if len(p.AutoResolved) > 0 {
-		fmt.Fprintf(w, "%snote: %s also conflict; resolved automatically for checking (regenerate after merge)\n", ind, strings.Join(p.AutoResolved, ", "))
-	}
-	switch p.Status {
-	case StatusText:
-		fmt.Fprintf(w, "%sgit cannot merge %s, so deeper checks wait until that is fixed\n", ind, strings.Join(p.TextConflicts, ", "))
-		return
-	case StatusBuild:
-		fmt.Fprintf(w, "%sEach branch compiles alone; the merge does not:\n", ind)
-		if md {
-			fmt.Fprintf(w, "```\n%s\n```\n", p.BuildError)
-		} else {
-			for _, l := range strings.Split(p.BuildError, "\n") {
-				fmt.Fprintf(w, "    %s\n", l)
+	return "·"
+}
+
+func writeFindingsText(w io.Writer, p *PairReport) {
+	for _, f := range p.Findings {
+		where := ""
+		if f.Where != "" {
+			where = f.Where + ": "
+		}
+		count := ""
+		if f.Total > 0 {
+			count = fmt.Sprintf(" (%d of %d inputs)", f.Failing, f.Total)
+		}
+		fmt.Fprintf(w, "  %s %-9s %s%s%s\n", mark(f.Severity), f.Layer, where, f.Title, count)
+		for _, l := range strings.Split(strings.TrimSpace(f.Detail), "\n") {
+			if l != "" {
+				fmt.Fprintf(w, "              %s\n", l)
 			}
 		}
-		return
-	}
-	for _, f := range p.Schema {
-		tag := "BREAKS: " + f.Kind
-		if !f.Severe {
-			tag = "REVIEW: " + f.Kind
-		}
-		if f.Kind == "note" {
-			tag = "note"
-		}
-		fmt.Fprintf(w, "%s• [%s] %s\n", ind, tag, strings.ReplaceAll(f.Detail, "\n", "\n"+ind+"  "))
-	}
-	for _, t := range p.Tests {
-		fmt.Fprintf(w, "%s• test %s (from %s branch) passes on its branch, FAILS after merge\n", ind, code(t.Test), t.From)
-		if t.Output != "" {
-			for _, l := range strings.Split(t.Output, "\n") {
-				if md {
-					fmt.Fprintf(w, "  > %s\n", l)
-				} else {
-					fmt.Fprintf(w, "      %s\n", l)
-				}
+		for _, x := range f.Witnesses {
+			fmt.Fprintf(w, "              (%s)  main=%s  %s=%s  %s=%s  merged=%s", x.Input, x.Base, short(p.Left), x.Left, short(p.Right), x.Right, x.Merge)
+			if x.Want != "" {
+				fmt.Fprintf(w, "  expected=%s", x.Want)
 			}
-		}
-	}
-	for _, b := range p.Behavior {
-		tag := "BREAKS: " + b.Kind
-		if !SevereKind(b.Kind) {
-			tag = "REVIEW: " + b.Kind
-		}
-		fmt.Fprintf(w, "%s• [%s] %s: %s (%d of %d generated inputs)\n", ind, tag, code(displayName(b.Function)), b.Explain, b.Failing, b.Total)
-		if md {
-			fmt.Fprintf(w, "\n  | input | main | %s | %s | **merged** | expected |\n  |---|---|---|---|---|---|\n", short(p.Left), short(p.Right))
-		}
-		for _, x := range b.Witnesses {
-			want := x.Want
-			if want == "" {
-				want = "your call"
-			}
-			if md {
-				cell := func(v string) string {
-					if v == Absent {
-						return "_(not in branch)_"
-					}
-					return strings.ReplaceAll(v, "|", "\\|")
-				}
-				fmt.Fprintf(w, "  | `%s` | %s | %s | %s | **%s** | %s |\n", x.Input, cell(x.Base), cell(x.Left), cell(x.Right), cell(x.Merge), cell(want))
-			} else {
-				fmt.Fprintf(w, "      (%s)  main=%s  left=%s  right=%s  → merged=%s", x.Input, x.Base, x.Left, x.Right, x.Merge)
-				if x.Want != "" {
-					fmt.Fprintf(w, "  expected=%s", x.Want)
-				}
-				fmt.Fprintln(w)
-			}
-		}
-		if md {
 			fmt.Fprintln(w)
 		}
 	}
+	if len(p.AutoResolved) > 0 {
+		fmt.Fprintf(w, "  · note      %s also conflict; resolved automatically for checking\n", strings.Join(p.AutoResolved, ", "))
+	}
 	for _, n := range p.Notes {
-		fmt.Fprintf(w, "%snote: %s\n", ind, n)
+		fmt.Fprintf(w, "  · note      %s\n", n)
 	}
 }
 
-// WriteMarkdown renders a PR comment. If focus is set, only pairs that
-// include that branch are listed (one PR's view of the others).
+// ------------------------------------------------------------ markdown ----
+
+func mdCell(s string) string {
+	if s == Absent {
+		return "_(not there)_"
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, "|", "\\|"), "\n", " ")
+}
+
+// WriteMarkdown renders a PR comment or job summary. With focus set it is
+// one pull request's view of every other open one.
 func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 	var pairs []*PairReport
 	for _, p := range r.sortedPairs() {
@@ -240,38 +234,117 @@ func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 			pairs = append(pairs, p)
 		}
 	}
-	bad, review := 0, 0
+	other := func(p *PairReport) string {
+		switch {
+		case focus == "":
+			return short(p.Left) + " × " + short(p.Right)
+		case p.Left == focus:
+			return short(p.Right)
+		}
+		return short(p.Left)
+	}
+	// GitHub links "#12" to the pull request, but not inside code formatting.
+	cell := func(p *PairReport) string {
+		if o := other(p); strings.HasPrefix(o, "#") {
+			return o
+		}
+		return "`" + other(p) + "`"
+	}
+	breaks, review, git, safe := counts(pairs)
+	subject := "These branches"
+	if focus != "" {
+		subject = "This PR"
+	}
+
+	fmt.Fprintln(w, "<!-- clash -->") // lets the GitHub Action find and update its comment
+	fmt.Fprintln(w, "### 🔀 Clash")
+	fmt.Fprintln(w)
+	switch {
+	case breaks > 0:
+		fmt.Fprintf(w, "**%s breaks when merged with %s.** Each branch passes on its own; the problem only appears in the combination.\n", subject, plural(breaks, "other open PR", "other open PRs"))
+	case review > 0:
+		fmt.Fprintf(w, "**Nothing breaks, but %s.**\n", plural(review, "merge needs a second look", "merges need a second look"))
+	default:
+		fmt.Fprintf(w, "**No conflicts with %s.** ✅\n", plural(len(pairs), "other open PR", "other open PRs"))
+	}
+	fmt.Fprintln(w)
+
+	var rows []*PairReport
 	for _, p := range pairs {
-		if p.Status.Severe() {
-			bad++
-		} else if p.Status == StatusDivergent {
-			review++
+		if p.Status.Severe() || p.Status == StatusDivergent {
+			rows = append(rows, p)
 		}
 	}
-	title := "### 🔀 Clash: cross-PR merge check"
-	fmt.Fprintln(w, title)
-	if bad+review == 0 {
-		fmt.Fprintf(w, "\nNo conflicts across %d branch pairs. ✅\n", len(pairs))
-		return
-	}
-	fmt.Fprintf(w, "\nEach branch is green on its own. Merged in pairs: **%d break**, **%d need a human decision**, %d are safe (%d pairs checked).\n\n",
-		bad, review, len(pairs)-bad-review, len(pairs))
-	fmt.Fprintln(w, "| with | result |\n|---|---|")
-	for _, p := range pairs {
-		other := p.Right
-		if focus == "" {
-			other = p.Left + " × " + p.Right
-		} else if p.Right == focus {
-			other = p.Left
+	if len(rows) > 0 {
+		fmt.Fprintln(w, "| With | Result | What happens |\n|---|---|---|")
+		for _, p := range rows {
+			fmt.Fprintf(w, "| %s | %s | %s |\n", cell(p), p.Status.verdict(), mdCell(p.Headline()))
 		}
-		fmt.Fprintf(w, "| `%s` | %s |\n", other, p.Status.Icon())
-	}
-	for _, p := range pairs {
-		if p.Status == StatusClean || p.Status == StatusIndep || p.Status == StatusText {
-			continue
+		for _, p := range rows {
+			fmt.Fprintf(w, "\n<details><summary><b>%s</b>: %s</summary>\n\n", other(p), mdCell(p.Headline()))
+			writeFindingsMarkdown(w, p)
+			fmt.Fprintln(w, "\n</details>")
 		}
-		fmt.Fprintf(w, "\n<details><summary><b>%s × %s</b>: %s</summary>\n\n", p.Left, p.Right, p.Status)
-		writePairBody(w, p, true)
-		fmt.Fprintln(w, "\n</details>")
+		fmt.Fprintln(w)
 	}
+
+	var foot []string
+	if safe > 0 {
+		foot = append(foot, fmt.Sprintf("%s merge safely", plural(safe, "PR", "PRs")))
+	}
+	if git > 0 {
+		var names []string
+		for _, p := range pairs {
+			if p.Status == StatusText {
+				names = append(names, cell(p))
+			}
+		}
+		foot = append(foot, "git conflicts with "+strings.Join(names, ", ")+" (fix those first; Clash checks underneath on the next push)")
+	}
+	if n := autoResolvedPairs(pairs); n > 0 {
+		foot = append(foot, fmt.Sprintf("lockfile conflicts resolved automatically in %s", plural(n, "pair", "pairs")))
+	}
+	if len(foot) > 0 {
+		fmt.Fprintf(w, "<sub>%s. [What is Clash?](https://github.com/20041540MichaelKelly/Clash)</sub>\n", strings.Join(foot, "; "))
+	} else {
+		fmt.Fprintln(w, "<sub>[What is Clash?](https://github.com/20041540MichaelKelly/Clash)</sub>")
+	}
+}
+
+func writeFindingsMarkdown(w io.Writer, p *PairReport) {
+	for _, f := range p.Findings {
+		label := map[Severity]string{Break: "Breaks", Review: "Check", Info: "Note"}[f.Severity]
+		where := ""
+		if f.Where != "" {
+			where = "`" + f.Where + "` "
+		}
+		fmt.Fprintf(w, "**%s (%s)** %s%s\n", label, f.Layer, where, f.Title)
+		if f.Total > 0 {
+			fmt.Fprintf(w, "<br><sub>%d of %d generated inputs</sub>\n", f.Failing, f.Total)
+		}
+		if d := strings.TrimSpace(f.Detail); d != "" {
+			fmt.Fprintf(w, "\n```\n%s\n```\n", d)
+		}
+		if len(f.Witnesses) > 0 {
+			fmt.Fprintf(w, "\n| Input | main | `%s` | `%s` | **merged** | expected |\n|---|---|---|---|---|---|\n", short(p.Left), short(p.Right))
+			for _, x := range f.Witnesses {
+				want := x.Want
+				if want == "" {
+					want = "your call"
+				}
+				fmt.Fprintf(w, "| `%s` | %s | %s | %s | **%s** | %s |\n", mdCell(x.Input), mdCell(x.Base), mdCell(x.Left), mdCell(x.Right), mdCell(x.Merge), mdCell(want))
+			}
+		}
+		fmt.Fprintln(w)
+	}
+	if len(p.AutoResolved) > 0 {
+		fmt.Fprintf(w, "<sub>%s also conflict; Clash resolved them to check the code. Regenerate after merging.</sub>\n", strings.Join(p.AutoResolved, ", "))
+	}
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }

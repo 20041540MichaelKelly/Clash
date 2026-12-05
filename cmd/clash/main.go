@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/20041540MichaelKelly/clash"
 )
@@ -27,6 +29,7 @@ func main() {
 	format := flag.String("format", "text", "text | markdown | json")
 	inputs := flag.Int("inputs", 200, "generated inputs per probed function")
 	noTests := flag.Bool("no-tests", false, "skip running existing test suites")
+	workers := flag.Int("j", defaultWorkers(), "pairs to analyse in parallel")
 	failOnGit := flag.Bool("fail-on-git-conflict", false, "also exit 1 on ordinary git conflicts")
 	var excludes multiFlag
 	flag.Var(&excludes, "exclude", "skip branches matching a glob, e.g. 'dependabot/*' (repeatable)")
@@ -60,23 +63,29 @@ func main() {
 	}
 	defer ws.Close()
 	opt := clash.DefaultOptions()
-	opt.Inputs, opt.RunTests = *inputs, !*noTests
+	opt.Inputs, opt.RunTests, opt.Workers = *inputs, !*noTests, *workers
 	an := clash.NewAnalyzer(ws, opt)
 
-	run := &clash.Run{Branches: branches}
+	var pairs [][2]string
 	for i := 0; i < len(branches); i++ {
 		for j := i + 1; j < len(branches); j++ {
-			if *focus != "" && branches[i] != *focus && branches[j] != *focus {
-				continue
+			if *focus == "" || branches[i] == *focus || branches[j] == *focus {
+				pairs = append(pairs, [2]string{branches[i], branches[j]})
 			}
-			fmt.Fprintf(os.Stderr, "  merging %s × %s …\n", branches[i], branches[j])
-			p, err := an.AnalyzePair(branches[i], branches[j])
-			if err != nil {
-				fail(err)
-			}
-			run.Pairs = append(run.Pairs, p)
 		}
 	}
+	var mu sync.Mutex
+	done := 0
+	results, err := an.RunPairs(pairs, func(l, r string) {
+		mu.Lock()
+		done++
+		fmt.Fprintf(os.Stderr, "  [%d/%d] %s × %s\n", done, len(pairs), l, r)
+		mu.Unlock()
+	})
+	if err != nil {
+		fail(err)
+	}
+	run := &clash.Run{Branches: branches, Pairs: results}
 
 	switch *format {
 	case "json":
@@ -115,6 +124,17 @@ func filterBranches(branches []string, excludes []string, focus string) []string
 		}
 	}
 	return out
+}
+
+func defaultWorkers() int {
+	n := runtime.NumCPU() / 2
+	if n < 1 {
+		n = 1
+	}
+	if n > 4 {
+		n = 4
+	}
+	return n
 }
 
 func contains(xs []string, s string) bool {

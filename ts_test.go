@@ -282,7 +282,7 @@ func TestSchemaJudge(t *testing.T) {
 	}
 	r2 := map[string]string{"column U.a": "INT"}
 	l2 := map[string]string{"column U.a": "BLOB"}
-	if f := judgeSchema("s", b, l2, r2, r2); len(f) != 1 || f[0].Severe {
+	if f := judgeSchema("s", b, l2, r2, r2); len(f) != 1 || f[0].Severity != Review {
 		t.Errorf("divergent change should be review-level: %+v", f)
 	}
 }
