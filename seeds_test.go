@@ -129,3 +129,87 @@ obj.quote('x', 1, true); // method: skipped
 }
 
 type astExpr = ast.Expr
+
+func TestConditionSeedsCombineBoundaries(t *testing.T) {
+	dir := writeModule(t, map[string]string{"tax/vat.go": `package tax
+
+type Cents int
+
+func VAT(country string, cents Cents, business bool) Cents {
+	if business {
+		return 0
+	}
+	if country == "NO" && cents >= 25000 {
+		cents -= 2500
+	}
+	switch country {
+	case "SE", "DK":
+		return cents / 4
+	}
+	return cents * 23 / 100
+}
+`})
+	c, err := ParseModule(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := BuildProbe(c, "tax.VAT", ProbeConfig{Inputs: 200, Conditions: true, Codes: []*Code{c}})
+	if p == nil || p.CondSeeded != 3*5*2 {
+		t.Fatalf("want every combination of 3 countries, 5 amounts and 2 flags, got %+v", p)
+	}
+	want := map[string]bool{`VAT("NO", 50000, false)`: true, `VAT("SE", 24999, true)`: true, `VAT("DK", 12500, false)`: true}
+	for _, call := range p.Calls[:p.CondSeeded] {
+		delete(want, call)
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing %v in %v", want, p.Calls[:p.CondSeeded])
+	}
+}
+
+func TestConditionSeedsFollowCallsConstantsAndMapKeys(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"zones/zones.go": "package zones\n\nconst Home = \"IE\"\n",
+		"shop/shop.go": `package shop
+
+import "example.com/m/zones"
+
+var catalog = map[string]int{"tea": 350, "mug": 1200}
+
+func Total(sku string, qty int, country string) int {
+	return line(sku, qty) + ship(country)
+}
+
+func line(sku string, qty int) int {
+	if qty <= 0 {
+		return 0
+	}
+	return catalog[sku] * qty
+}
+
+func ship(c string) int {
+	if c == zones.Home {
+		return 495
+	}
+	return 995
+}
+`})
+	c, err := ParseModule(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := c.Symbols["shop.Total"]
+	var params []ast.Expr
+	for _, f := range s.Decl.Type.Params.List {
+		for range f.Names {
+			params = append(params, f.Type)
+		}
+	}
+	g := &gen{code: c, pkg: "shop"}
+	got := conditionValues([]*Code{c}, "shop.Total", params, g.underlying)
+	want := [][]string{{`"tea"`, `"mug"`}, {"0", "-1", "1"}, {`"IE"`}}
+	for i := range want {
+		if strings.Join(got[i], ",") != strings.Join(want[i], ",") {
+			t.Errorf("param %d: got %v, want %v", i, got[i], want[i])
+		}
+	}
+}

@@ -21,6 +21,7 @@ type Options struct {
 	// All default to the full method.
 	NoLiterals   bool // random inputs only, no literals from the code
 	NoCallSites  bool // no harvested, amplified or recombined call arguments
+	NoConditions bool // no values combined from the parameters' branch conditions
 	NoRenames    bool // treat renamed or moved functions as new
 	NoCompFilter bool // report independent compositions (precedence, additive)
 	NoPrefilter  bool // probe every function either branch reaches, not both

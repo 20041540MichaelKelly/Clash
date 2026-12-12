@@ -109,6 +109,7 @@ type Stats struct {
 	Interacting  int `json:"interacting"`  // functions both branches' changes reach
 	Inputs       int `json:"inputs"`       // inputs generated across probed functions
 	Seeded       int `json:"seeded"`       // of which came from call sites
+	Conditions   int `json:"conditions"`   // and from branch conditions
 }
 
 func (r *PairReport) add(fs ...Finding) { r.Findings = append(r.Findings, fs...) }

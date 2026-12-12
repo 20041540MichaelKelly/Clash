@@ -26,6 +26,7 @@ type Symbol struct {
 	Refs    []string
 	Decl    *ast.FuncDecl
 	Type    *ast.TypeSpec
+	Value   ast.Expr // initial value of a var or const, if written
 	fset    *token.FileSet
 
 	// TypeScript / JavaScript symbols.
@@ -178,12 +179,15 @@ func ParseModule(dir string) (*Code, error) {
 							kind = "const"
 						}
 						h := hashNode(fset, sp)
-						for _, n := range sp.Names {
+						for i, n := range sp.Names {
 							if n.Name == "_" {
 								continue
 							}
 							s := &Symbol{Key: fi.pkg + "." + n.Name, Pkg: fi.pkg, PkgName: fi.file.Name.Name,
 								Name: n.Name, Kind: kind, Hash: h, fset: fset}
+							if i < len(sp.Values) {
+								s.Value = sp.Values[i]
+							}
 							c.Symbols[s.Key] = s
 							all = append(all, pending{s, sp, fi})
 						}

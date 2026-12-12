@@ -225,7 +225,8 @@ func (p *pair) checkBehaviour() bool {
 	groups := map[string][]*ProbeSpec{}
 	shared := map[string]map[string][]string{}
 	cfg := ProbeConfig{Inputs: a.Opt.Inputs, Seed: a.Opt.Seed, Dirs: []string{p.base.dir, p.left.dir, p.right.dir},
-		Literals: !a.Opt.NoLiterals, CallSites: !a.Opt.NoCallSites, Stable: p.stable}
+		Literals: !a.Opt.NoLiterals, CallSites: !a.Opt.NoCallSites, Stable: p.stable,
+		Conditions: !a.Opt.NoConditions, Codes: []*Code{p.base.code, p.left.code, p.right.code, p.merge.code}}
 	for _, k := range cands {
 		if r.Probed >= a.Opt.MaxProbe {
 			r.Notes = append(r.Notes, fmt.Sprintf("probe limit reached (%d functions)", a.Opt.MaxProbe))
@@ -263,6 +264,7 @@ func (p *pair) checkBehaviour() bool {
 		r.Probed++
 		r.Stats.Inputs += len(probe.Inputs)
 		r.Stats.Seeded += probe.Seeded
+		r.Stats.Conditions += probe.CondSeeded
 	}
 
 	// Findings name the branches instead of saying "left" and "right".

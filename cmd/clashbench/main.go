@@ -25,7 +25,8 @@ var configs = map[string]func(*clash.Options){
 	"full":          func(o *clash.Options) {},
 	"no-callsites":  func(o *clash.Options) { o.NoCallSites = true },
 	"no-literals":   func(o *clash.Options) { o.NoLiterals = true },
-	"random-only":   func(o *clash.Options) { o.NoCallSites, o.NoLiterals = true, true },
+	"no-conditions": func(o *clash.Options) { o.NoConditions = true },
+	"random-only":   func(o *clash.Options) { o.NoCallSites, o.NoLiterals, o.NoConditions = true, true, true },
 	"no-methods":    func(o *clash.Options) { o.NoMethods = true },
 	"no-renames":    func(o *clash.Options) { o.NoRenames = true },
 	"no-compfilter": func(o *clash.Options) { o.NoCompFilter = true },
@@ -45,7 +46,7 @@ func main() {
 
 	var names []string
 	if *cfgList == "all" {
-		names = []string{"full", "no-callsites", "no-literals", "random-only", "no-methods", "no-renames", "no-compfilter", "no-shapeproj", "merge-graph", "no-prefilter"}
+		names = []string{"full", "no-callsites", "no-literals", "no-conditions", "random-only", "no-methods", "no-renames", "no-compfilter", "no-shapeproj", "merge-graph", "no-prefilter"}
 	} else {
 		names = strings.Split(*cfgList, ",")
 	}
@@ -134,7 +135,7 @@ func main() {
 }
 
 var header = []string{"scenario", "conflict", "layer", "config", "seed", "inputs", "status", "found_layer", "kind",
-	"flagged", "correct", "seconds", "probed", "generated", "seeded", "interacting", "reachable"}
+	"flagged", "correct", "seconds", "probed", "generated", "seeded", "conditions", "interacting", "reachable"}
 
 func run(repo string, s bench.Scenario, cfg string, seed, budget int) []string {
 	ws, err := clash.NewWorkspace(clash.Git{Dir: repo})
@@ -150,7 +151,7 @@ func run(repo string, s bench.Scenario, cfg string, seed, budget int) []string {
 	secs := time.Since(start).Seconds()
 	if err != nil {
 		return []string{s.Name, strconv.FormatBool(s.Conflict), s.Layer, cfg, strconv.Itoa(seed), strconv.Itoa(budget),
-			"error: " + err.Error(), "", "", "", "false", fmt.Sprintf("%.2f", secs), "0", "0", "0", "0", "0"}
+			"error: " + err.Error(), "", "", "", "false", fmt.Sprintf("%.2f", secs), "0", "0", "0", "0", "0", "0"}
 	}
 	flagged := r.Status.Severe() || r.Status == clash.StatusDivergent
 	layer, kind := "", ""
@@ -163,7 +164,7 @@ func run(repo string, s bench.Scenario, cfg string, seed, budget int) []string {
 	correct := flagged == s.Conflict && (!s.Conflict || layer == s.Layer)
 	return []string{s.Name, strconv.FormatBool(s.Conflict), s.Layer, cfg, strconv.Itoa(seed), strconv.Itoa(budget),
 		string(r.Status), layer, kind, strconv.FormatBool(flagged), strconv.FormatBool(correct), fmt.Sprintf("%.2f", secs),
-		strconv.Itoa(r.Probed), strconv.Itoa(r.Stats.Inputs), strconv.Itoa(r.Stats.Seeded),
+		strconv.Itoa(r.Probed), strconv.Itoa(r.Stats.Inputs), strconv.Itoa(r.Stats.Seeded), strconv.Itoa(r.Stats.Conditions),
 		strconv.Itoa(r.Stats.Interacting), strconv.Itoa(r.Stats.Reachable)}
 }
 

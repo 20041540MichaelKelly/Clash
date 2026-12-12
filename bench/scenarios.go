@@ -2,14 +2,14 @@ package bench
 
 import "strings"
 
-// All is ClashBench: 11 broken merges and 8 that are fine. Every merge is
+// All is ClashBench: 12 broken merges and 8 that are fine. Every merge is
 // free of textual conflicts, so git alone would accept all of them.
 var All = []Scenario{
 	dupFunc(), dupMethod(), buildRename(), testThreshold(), lostRefactor(),
 	nordic("callsite-harvest", "a test calls Cost with the triggering zone and weight", `"EU-NORTH", 40`, `"US", 2`),
 	nordic("callsite-amplify", "a test calls Cost at the threshold; one more kilogram triggers", `"EU-NORTH", 30`, `"US", 2`),
 	nordic("callsite-recombine", "the zone and the weight come from different calls", `"EU-NORTH", 2`, `"US", 35`),
-	literalVAT(), tsDup(), sqlColumn(),
+	conjunctionVAT(), literalMap(), tsDup(), sqlColumn(),
 	negRename(), negAdditive(), negPrecedence(), negShape(), negSameChange(), negIndependent(), negMethodShape(), negNondeterministic(),
 }
 
@@ -143,10 +143,11 @@ func Fee(a int) int {
 	}
 }
 
-// nordic is a duplicate surcharge that only shows for a heavy parcel to the
-// Nordic zone. The zone's name is a constant in another package, so no
-// literal in the shipping package and no random string reaches it; only
-// calls elsewhere in the code do.
+// nordic is a duplicate surcharge that only shows for a heavy parcel to a
+// Nordic zone. Whether a zone is Nordic is decided by a helper predicate in
+// another package (a prefix test, not a comparison), so neither the
+// shipping package's literals, nor its branch conditions, nor random
+// strings reach a Nordic zone; only calls elsewhere in the code do.
 func nordic(name, purpose, call1, call2 string) Scenario {
 	cost := `package ship
 
@@ -155,7 +156,7 @@ import "example.com/m/zones"
 // Cost is the shipping cost in cents for a parcel of kg kilograms.
 func Cost(zone string, kg int) int {
 	c := 500 + 100*kg
-	if zone == zones.Nordic {
+	if zones.IsNordic(zone) {
 		c += 400
 	}
 	// surcharges
@@ -166,8 +167,14 @@ func Cost(zone string, kg int) int {
 	return Scenario{
 		Name: name, Purpose: "call-site seeding: " + purpose, Conflict: true, Layer: "behaviour",
 		Base: withMod(map[string]string{
-			"zones/zones.go": "package zones\n\nconst Nordic = \"EU-NORTH\"\n",
-			"ship/ship.go":   cost,
+			"zones/zones.go": `package zones
+
+import "strings"
+
+// IsNordic reports whether a zone code is in the Nordic region.
+func IsNordic(zone string) bool { return strings.HasPrefix(zone, "EU-N") }
+`,
+			"ship/ship.go": cost,
 			"checkout/checkout.go": `package checkout
 
 import "example.com/m/ship"
@@ -189,29 +196,59 @@ func TestQuotes(t *testing.T) {
 `,
 		}),
 		Left:  map[string]string{"ship/ship.go": strings.Replace(cost, "\t\tc += 400\n", "\t\tc += 400\n\t\tif kg > 30 {\n\t\t\tc += 1500\n\t\t}\n", 1)},
-		Right: map[string]string{"ship/ship.go": strings.Replace(cost, "\t// end\n", "\t// end\n\tif zone == zones.Nordic && kg > 30 {\n\t\tc += 1500\n\t}\n", 1)},
+		Right: map[string]string{"ship/ship.go": strings.Replace(cost, "\t// end\n", "\t// end\n\tif zones.IsNordic(zone) && kg > 30 {\n\t\tc += 1500\n\t}\n", 1)},
 	}
 }
 
-func literalVAT() Scenario {
+func conjunctionVAT() Scenario {
 	base := `package tax
 
 // VAT in cents for an order of cents.
 func VAT(country string, cents int, business bool) int {
+	// relief
 	if business {
 		return 0
 	}
-	// relief
 	// rates
 	return cents * 23 / 100
 }
 `
 	relief := "\tif country == \"NO\" && cents >= 25000 {\n\t\tcents -= 2500\n\t}\n"
 	return Scenario{
-		Name: "literal-vat", Purpose: "literal seeding: the trigger (\"NO\", at least 25000) is written in the package", Conflict: true, Layer: "behaviour",
+		Name: "conjunction-vat", Purpose: "condition seeding: the relief is applied twice only for \"NO\", at least 27500 cents, and not business", Conflict: true, Layer: "behaviour",
 		Base:  withMod(map[string]string{"tax/vat.go": base}),
 		Left:  map[string]string{"tax/vat.go": strings.Replace(base, "\t// relief\n", "\t// relief\n"+relief, 1)},
 		Right: map[string]string{"tax/vat.go": strings.Replace(base, "\t// rates\n", relief+"\t// rates\n", 1)},
+	}
+}
+
+func literalMap() Scenario {
+	base := `package tax
+
+var rates = map[string]int{"NO": 25, "IE": 23, "DE": 19}
+
+// Rate is the VAT rate for a country, in percent.
+func Rate(country string) int {
+	r, ok := rates[country]
+	if !ok {
+		r = 20
+	}
+	// reductions
+	// end
+	return r
+}
+`
+	return Scenario{
+		Name: "literal-map", Purpose: "literal seeding: the triggering country is only a map key in the package, never compared", Conflict: true, Layer: "behaviour",
+		Base: withMod(map[string]string{"tax/rate.go": base}),
+		Left: map[string]string{
+			"tax/rate.go":    strings.Replace(base, "\t// reductions\n", "\t// reductions\n\tr -= reduced[country]\n", 1),
+			"tax/reduced.go": "package tax\n\n// reduced is the 2027 cut to Norway's rate.\nvar reduced = map[string]int{\"NO\": 10}\n",
+		},
+		Right: map[string]string{
+			"tax/rate.go": strings.Replace(base, "\t// end\n", "\t// end\n\tr -= cuts[country]\n", 1),
+			"tax/cuts.go": "package tax\n\n// cuts lowers Norway's rate from 2027.\nvar cuts = map[string]int{\"NO\": 10}\n",
+		},
 	}
 }
 

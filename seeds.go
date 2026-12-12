@@ -14,11 +14,13 @@ import (
 
 // ProbeConfig controls input generation for one probe.
 type ProbeConfig struct {
-	Inputs    int      // inputs per function
-	Seed      int64    // varies the random generator (for repeated trials)
-	Dirs      []string // checkouts to harvest literals and call sites from
-	Literals  bool     // seed random values with literals found in the code
-	CallSites bool     // harvest, amplify and recombine real call arguments
+	Inputs     int      // inputs per function
+	Seed       int64    // varies the random generator (for repeated trials)
+	Dirs       []string // checkouts to harvest literals and call sites from
+	Literals   bool     // seed random values with literals found in the code
+	CallSites  bool     // harvest, amplify and recombine real call arguments
+	Conditions bool     // combine the values parameters are compared with
+	Codes      []*Code  // every version, for condition seeding
 
 	// Stable reports whether a named type ("pkg.T") is declared identically
 	// in every version. A generated literal of a type that differs between

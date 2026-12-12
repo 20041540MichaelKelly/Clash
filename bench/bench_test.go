@@ -8,8 +8,7 @@ import (
 )
 
 // Every scenario must merge without a textual conflict and be judged
-// correctly by the full method. literal-vat is left out: whether random
-// inputs reach its trigger depends on the seed (the paper reports its rate).
+// correctly by the full method.
 func TestFullMethodOnClashBench(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end-to-end")
@@ -33,9 +32,6 @@ func TestFullMethodOnClashBench(t *testing.T) {
 			}
 			if r.Status == clash.StatusText {
 				t.Fatalf("scenario has a textual conflict: %+v", r.Findings)
-			}
-			if s.Name == "literal-vat" {
-				return
 			}
 			flagged := r.Status.Severe() || r.Status == clash.StatusDivergent
 			if flagged != s.Conflict {

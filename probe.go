@@ -37,10 +37,11 @@ type ProbeSpec struct {
 	nres    int
 	types   []string // named types the call depends on (must match per version)
 
-	Lang   string // "go" or "ts"
-	File   string // TS: repo-relative module path
-	Export string // TS: export name
-	Seeded int    // inputs that came from call-site seeding (they come first)
+	Lang       string // "go" or "ts"
+	File       string // TS: repo-relative module path
+	Export     string // TS: export name
+	Seeded     int    // inputs that came from call-site seeding (they come first)
+	CondSeeded int    // inputs that came from condition seeding (next)
 
 	// Go methods. Each call gets a receiver of type *RecvType, built the way
 	// feedback-directed test generators build objects (Randoop, Pacheco et
@@ -299,6 +300,19 @@ func packageLiterals(dir, pkg string) (strs []string, ints []int64, floats []flo
 	return
 }
 
+// underlying names the basic type behind a parameter type ("int" for a
+// type Cents int), or the type's own text.
+func (g *gen) underlying(t ast.Expr) string {
+	if id, ok := t.(*ast.Ident); ok && !basicTypes[id.Name] {
+		if s := g.code.Symbols[g.pkg+"."+id.Name]; s != nil && s.Type != nil {
+			if u, ok := s.Type.Type.(*ast.Ident); ok && basicTypes[u.Name] {
+				return u.Name
+			}
+		}
+	}
+	return exprString(t)
+}
+
 // receiver is one way to build a method's receiver: new() returns a Go
 // expression of type *T and a description for witnesses ("" for zero).
 type receiver struct {
@@ -506,12 +520,38 @@ func BuildProbe(merged *Code, key string, cfg ProbeConfig) *ProbeSpec {
 			p.Recvs = append(p.Recvs, recv)
 		}
 	}
+	var observed [][]string
 	if cfg.CallSites && !variadic {
-		observed := goCallSites(cfg.Dirs, merged.Module, s.Pkg, s.Name, params, recvT != "")
+		observed = goCallSites(cfg.Dirs, merged.Module, s.Pkg, s.Name, params, recvT != "")
 		for _, args := range seedInputs(observed, len(params), n, g.rnd) {
 			addCall(args)
 		}
 		p.Seeded = len(p.Calls)
+	}
+	if cfg.Conditions && !variadic {
+		vals := conditionValues(cfg.Codes, key, params, g.underlying)
+		before := len(p.Calls)
+		// A parameter no condition constrains takes the values real calls
+		// pass for it, when there are any.
+		pools := make([][]string, len(params))
+		for _, args := range observed {
+			if len(args) == len(params) {
+				for i, a := range args {
+					pools[i] = append(pools[i], a)
+				}
+			}
+		}
+		fill := func(i int) string {
+			if len(pools[i]) > 0 {
+				return pools[i][g.rnd.Intn(len(pools[i]))]
+			}
+			v, _ := g.lit(params[i], 0)
+			return v
+		}
+		for _, args := range combine(vals, n/4, g.rnd, fill) {
+			addCall(args)
+		}
+		p.CondSeeded = len(p.Calls) - before
 	}
 	for tries := 0; len(p.Calls) < n && tries < n*6; tries++ {
 		var args []string
