@@ -13,8 +13,8 @@ import (
 // A conflict often hides behind a conjunction of branch conditions, such as
 // country == "NO" && cents >= 25000 && !business, that random inputs (even
 // drawn from a pool of the package's literals) almost never satisfy at once.
-// Goal-oriented test generation (Korel, IEEE TSE 1990) and boundary-value
-// analysis suggest a direct route: read the literals each parameter is
+// Branch-directed test data generation (Korel, IEEE TSE 1990) and
+// boundary-value analysis (Myers, 1979) suggest a direct route: read the literals each parameter is
 // compared with in the function's own conditions, in any of the four
 // versions, take boundary-value analysis's values around them (the
 // boundary, its neighbours, and for an ordering a nominal value well inside
