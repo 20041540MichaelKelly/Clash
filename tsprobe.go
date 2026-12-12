@@ -263,7 +263,8 @@ func (g *tsGen) defaultGen(def string) tsType {
 }
 
 // BuildTSProbe prepares inputs for an exported TS/JS function, or nil.
-func BuildTSProbe(merged *Code, key string, n int) *ProbeSpec {
+func BuildTSProbe(merged *Code, key string, cfg ProbeConfig) *ProbeSpec {
+	n := cfg.Inputs
 	s := merged.Symbols[key]
 	if s == nil || s.Lang != "ts" || s.Kind != "func" || s.ExportAs == "" || s.TSSig == "<generic>" ||
 		strings.HasSuffix(s.File, ".tsx") || strings.HasSuffix(s.File, ".jsx") {
@@ -271,7 +272,7 @@ func BuildTSProbe(merged *Code, key string, n int) *ProbeSpec {
 	}
 	h := fnv.New64a()
 	h.Write([]byte(key))
-	g := &tsGen{rnd: rand.New(rand.NewSource(int64(h.Sum64()))), code: merged, file: s.File}
+	g := &tsGen{rnd: rand.New(rand.NewSource(int64(h.Sum64()) ^ cfg.Seed)), code: merged, file: s.File}
 	// Literals from this file and the files it references.
 	files := map[string]bool{s.File: true}
 	for _, r := range s.Refs {
@@ -281,6 +282,9 @@ func BuildTSProbe(merged *Code, key string, n int) *ProbeSpec {
 	}
 	seenS, seenN := map[string]bool{}, map[float64]bool{}
 	for _, f := range sortedKeys(files) {
+		if !cfg.Literals {
+			break
+		}
 		l := merged.TSLits[f]
 		for _, x := range l.strs {
 			if !seenS[x] && !strings.ContainsAny(x, "/\\") {
@@ -327,6 +331,19 @@ func BuildTSProbe(merged *Code, key string, n int) *ProbeSpec {
 	}
 	p := &ProbeSpec{Key: key, Lang: "ts", Name: s.Name, File: s.File, Export: s.ExportAs, Sig: s.TSSig}
 	seen := map[string]bool{}
+	if cfg.CallSites {
+		observed := tsCallSites(cfg.Dirs, s.Name, len(gens))
+		for _, args := range seedInputs(observed, len(gens), n, g.rnd) {
+			js := "[" + strings.Join(args, ",") + "]"
+			if seen[js] {
+				continue
+			}
+			seen[js] = true
+			p.Calls = append(p.Calls, js)
+			p.Inputs = append(p.Inputs, strings.Join(args, ", "))
+		}
+		p.Seeded = len(p.Calls)
+	}
 	for tries := 0; len(p.Calls) < n && tries < n*6; tries++ {
 		args := make([]any, 0, len(gens))
 		for i, gt := range gens {

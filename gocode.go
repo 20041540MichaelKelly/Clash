@@ -295,10 +295,20 @@ func Changed(from, to *Code) map[string]bool {
 // targets (including the targets). It walks reverse edges breadth-first, so
 // recursion and cycles are handled exactly.
 func (c *Code) Reaches(targets map[string]bool) map[string]bool {
+	return ReachesAny([]*Code{c}, targets)
+}
+
+// ReachesAny is Reaches over the union of several versions' call graphs. A
+// function interacts with a change if it reaches the change in any version:
+// a branch that stops calling a helper the other branch fixed (a lost
+// update) leaves no edge in the merge, but the edge is still in the base.
+func ReachesAny(codes []*Code, targets map[string]bool) map[string]bool {
 	rev := map[string][]string{}
-	for k, s := range c.Symbols {
-		for _, r := range s.Refs {
-			rev[r] = append(rev[r], k)
+	for _, c := range codes {
+		for k, s := range c.Symbols {
+			for _, r := range s.Refs {
+				rev[r] = append(rev[r], k)
+			}
 		}
 	}
 	out := map[string]bool{}

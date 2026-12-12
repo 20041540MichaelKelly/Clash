@@ -2,6 +2,8 @@ package clash
 
 import (
 	"fmt"
+	"go/ast"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -96,22 +98,37 @@ func (p *pair) checkBuild() bool {
 	a := p.a
 	mb, lb, rb := a.build(p.merge.commit, p.merge.dir), a.build(p.left.commit, p.left.dir), a.build(p.right.commit, p.right.dir)
 	found := false
+	var broken []string
 	for _, f := range sortedKeys(mb) {
-		inL, inR := fileExists(p.left.dir, f), fileExists(p.right.dir, f)
+		inL, inR := unitExists(p.left.dir, f), unitExists(p.right.dir, f)
 		if (inL && lb[f] != "") || (inR && rb[f] != "") || (!inL && !inR) {
-			if f == "go.mod" {
-				p.report.Notes = append(p.report.Notes, "the Go code does not build on a branch by itself; Go checks skipped")
-			}
+			broken = append(broken, strings.TrimPrefix(f, "go:"))
 			continue
 		}
 		where, title := f, "doesn't load after merging"
-		if f == "go.mod" {
-			where, title = "Go packages", "don't compile after merging"
+		if d, ok := strings.CutPrefix(f, "go:"); ok {
+			where, title = "Go package "+d, "doesn't compile after merging"
+			if d == "." {
+				where = "the root Go package"
+			}
 		}
 		p.report.add(Finding{Layer: LayerBuild, Severity: Break, Kind: "build", Where: where, Title: title, Detail: mb[f]})
 		found = true
 	}
+	if len(broken) > 0 {
+		p.report.Notes = append(p.report.Notes, "already broken on a branch by itself, so not checked: "+strings.Join(broken, ", "))
+	}
 	return found
+}
+
+// unitExists reports whether a build unit (a file, or "go:<dir>" for a Go
+// package) exists in a checkout.
+func unitExists(dir, unit string) bool {
+	if d, ok := strings.CutPrefix(unit, "go:"); ok {
+		m, _ := filepath.Glob(filepath.Join(dir, d, "*.go"))
+		return len(m) > 0
+	}
+	return fileExists(dir, unit)
 }
 
 // ---- tests ----
@@ -166,14 +183,32 @@ func (p *pair) checkDatabase() bool {
 func (p *pair) checkBehaviour() bool {
 	a, r := p.a, p.report
 	chL, chR := Changed(p.base.code, p.left.code), Changed(p.base.code, p.right.code)
-	renames := Renames(p.base.code, p.left.code)
-	for k, v := range Renames(p.base.code, p.right.code) {
-		renames[k] = v
+	renames := map[string]string{}
+	if !a.Opt.NoRenames {
+		renames = Renames(p.base.code, p.left.code)
+		for k, v := range Renames(p.base.code, p.right.code) {
+			renames[k] = v
+		}
 	}
-	reachL, reachR := p.merge.code.Reaches(chL), p.merge.code.Reaches(chR)
+	graphs := []*Code{p.base.code, p.left.code, p.right.code, p.merge.code}
+	if a.Opt.MergeGraph {
+		graphs = graphs[3:]
+	}
+	reachL, reachR := ReachesAny(graphs, chL), ReachesAny(graphs, chR)
+	r.Stats.ChangedLeft, r.Stats.ChangedRight = len(chL), len(chR)
 	var cands []string
 	for k, s := range p.merge.code.Symbols {
-		if reachL[k] && reachR[k] && (s.Kind == "func" || s.Kind == "method") && (s.Lang != "ts" || s.ExportAs != "") {
+		if fn := s.Kind == "func" || s.Kind == "method"; fn && (reachL[k] || reachR[k]) {
+			r.Stats.Reachable++
+			if reachL[k] && reachR[k] {
+				r.Stats.Interacting++
+			}
+		}
+		meets := reachL[k] && reachR[k]
+		if a.Opt.NoPrefilter {
+			meets = reachL[k] || reachR[k]
+		}
+		if meets && (s.Kind == "func" || s.Kind == "method") && (s.Lang != "ts" || s.ExportAs != "") {
 			cands = append(cands, k)
 		}
 	}
@@ -188,7 +223,9 @@ func (p *pair) checkBehaviour() bool {
 	r.Interacting = cands
 
 	groups := map[string][]*ProbeSpec{}
-	litDirs := []string{p.base.dir, p.left.dir, p.right.dir}
+	shared := map[string]map[string][]string{}
+	cfg := ProbeConfig{Inputs: a.Opt.Inputs, Seed: a.Opt.Seed, Dirs: []string{p.base.dir, p.left.dir, p.right.dir},
+		Literals: !a.Opt.NoLiterals, CallSites: !a.Opt.NoCallSites, Stable: p.stable}
 	for _, k := range cands {
 		if r.Probed >= a.Opt.MaxProbe {
 			r.Notes = append(r.Notes, fmt.Sprintf("probe limit reached (%d functions)", a.Opt.MaxProbe))
@@ -198,13 +235,34 @@ func (p *pair) checkBehaviour() bool {
 		if lang == nil {
 			lang = goLang{}
 		}
-		probe := lang.Probe(p.merge.code, k, litDirs, a.Opt.Inputs)
+		if a.Opt.NoMethods && p.merge.code.Symbols[k].Kind == "method" {
+			r.Skipped = append(r.Skipped, k)
+			continue
+		}
+		probe := lang.Probe(p.merge.code, k, cfg)
+		if probe != nil && probe.Lang == "go" && !a.Opt.NoShapeProj {
+			if shared[probe.Pkg] == nil {
+				shared[probe.Pkg] = p.sharedFields(probe.Pkg)
+			}
+			probe.Shared = shared[probe.Pkg]
+		}
+		if probe != nil && probe.Lang == "go" && probe.RecvType != "" {
+			probe.State = p.sharedState(probe.Pkg, probe.RecvType)
+			if a.Opt.NoShapeProj {
+				probe.State = []string{"*"}
+			}
+			if probe.nres == 0 && len(probe.State) == 0 {
+				probe = nil // a method with no results and no state to compare
+			}
+		}
 		if probe == nil {
 			r.Skipped = append(r.Skipped, k)
 			continue
 		}
 		groups[probe.group()] = append(groups[probe.group()], probe)
 		r.Probed++
+		r.Stats.Inputs += len(probe.Inputs)
+		r.Stats.Seeded += probe.Seeded
 	}
 
 	// Findings name the branches instead of saying "left" and "right".
@@ -226,13 +284,92 @@ func (p *pair) checkBehaviour() bool {
 		for _, probe := range probes {
 			k := probe.rk()
 			o := Outputs{Base: base[k], Left: left[k], Right: right[k], Merge: merge[k], BaseAgain: baseAgain[k], MergeAgain: mergeAgain[k]}
-			if f := Judge(displayName(probe.Key), probe.Inputs, o); f != nil {
+			if f := JudgeWith(displayName(probe.Key), probe.Inputs, o, !a.Opt.NoCompFilter); f != nil {
 				f.Title = names.Replace(f.Title)
 				r.add(*f)
 			}
 		}
 	}
 	return false
+}
+
+// stable reports whether a symbol is declared identically in all versions.
+func (p *pair) stable(key string) bool {
+	m := p.merge.code.Symbols[key]
+	for _, v := range p.all() {
+		if s := v.code.Symbols[key]; s == nil || m == nil || s.Hash != m.Hash {
+			return false
+		}
+	}
+	return true
+}
+
+// sharedState lists the fields of a receiver type that every version
+// declares, so recorded state compares like with like: a field a branch
+// adds is not, by itself, a difference in behaviour. A non-struct type is
+// recorded whole ("*") when it is identical everywhere.
+func (p *pair) sharedState(pkg, typ string) []string {
+	if f, ok := p.sharedFields(pkg)[typ]; ok {
+		return f
+	}
+	for _, v := range p.all() {
+		s := v.code.Symbols[pkg+"."+typ]
+		if s == nil || s.Type == nil || s.Hash != p.base.code.Symbols[pkg+"."+typ].Hash {
+			return nil
+		}
+	}
+	return []string{"*"}
+}
+
+// sharedFields maps each struct type of a package, present in all four
+// versions, to the field names all four declare.
+func (p *pair) sharedFields(pkg string) map[string][]string {
+	out := map[string][]string{}
+	for k, s := range p.base.code.Symbols {
+		if s.Pkg != pkg || s.Kind != "type" || s.Lang == "ts" {
+			continue
+		}
+		var common []string
+		ok := true
+		for i, v := range p.all() {
+			vs := v.code.Symbols[k]
+			if vs == nil || vs.Type == nil {
+				ok = false
+				break
+			}
+			st, isStruct := vs.Type.Type.(*ast.StructType)
+			if !isStruct {
+				ok = false
+				break
+			}
+			var names []string
+			for _, f := range st.Fields.List {
+				if len(f.Names) == 0 {
+					names = append(names, recvName(f.Type))
+				}
+				for _, n := range f.Names {
+					if n.Name != "_" {
+						names = append(names, n.Name)
+					}
+				}
+			}
+			if i == 0 {
+				common = names
+				continue
+			}
+			var keep []string
+			for _, n := range common {
+				if contains(names, n) {
+					keep = append(keep, n)
+				}
+			}
+			common = keep
+		}
+		if ok {
+			out[s.Name] = common
+		}
+	}
+	return out
 }
 
 // probesFor picks the probes that compile against a version. A function a
@@ -260,7 +397,7 @@ func probesFor(probes []*ProbeSpec, c, merged *Code, renames map[string]string) 
 				continue
 			}
 		} else {
-			if old.Signature() != p.Sig {
+			if old.Signature() != p.Sig || (p.RecvType != "" && old.Recv != p.RecvType) {
 				continue
 			}
 			alt.Calls = make([]string, len(p.Calls))

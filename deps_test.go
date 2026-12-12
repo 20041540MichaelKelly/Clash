@@ -136,3 +136,25 @@ func TestCodeConflictsAreInformational(t *testing.T) {
 		t.Error("lockfile detection")
 	}
 }
+
+func TestInferModulePath(t *testing.T) {
+	dir := t.TempDir()
+	for name, src := range map[string]string{
+		"mux.go":            "package chi\n",
+		"middleware/log.go": "package middleware\n",
+		"chi_test.go":       "package chi\n\nimport _ \"github.com/pressly/chi/middleware\"\n",
+	} {
+		os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o755)
+		os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644)
+	}
+	if got := inferModulePath(dir); got != "github.com/pressly/chi" {
+		t.Fatalf("got %q", got)
+	}
+	if err := synthesizeGoMod(dir, "github.com/go-chi/chi"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if !strings.HasPrefix(string(b), "module github.com/pressly/chi\n") {
+		t.Fatalf("go.mod = %q", b)
+	}
+}

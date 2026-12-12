@@ -98,6 +98,17 @@ type PairReport struct {
 	Probed       int       `json:"probedFunctions"`
 	Skipped      []string  `json:"skippedFunctions,omitempty"`
 	Notes        []string  `json:"notes,omitempty"`
+	Stats        Stats     `json:"stats"`
+}
+
+// Stats measures how much work the analysis did for a pair.
+type Stats struct {
+	ChangedLeft  int `json:"changedLeft"`  // functions the left branch changed
+	ChangedRight int `json:"changedRight"` // functions the right branch changed
+	Reachable    int `json:"reachable"`    // functions either branch's changes reach
+	Interacting  int `json:"interacting"`  // functions both branches' changes reach
+	Inputs       int `json:"inputs"`       // inputs generated across probed functions
+	Seeded       int `json:"seeded"`       // of which came from call sites
 }
 
 func (r *PairReport) add(fs ...Finding) { r.Findings = append(r.Findings, fs...) }

@@ -33,9 +33,18 @@ func main() {
 	failOnGit := flag.Bool("fail-on-git-conflict", false, "also exit 1 on ordinary git conflicts")
 	var excludes multiFlag
 	flag.Var(&excludes, "exclude", "skip branches matching a glob, e.g. 'dependabot/*' (repeatable)")
+	replay := flag.Int("replay", 0, "replay the last N two-parent merges of -base through Clash (0 = off, -1 = all)")
+	skip := flag.Int("replay-skip", 0, "with -replay: skip the newest K merges first (to resume or split a long replay)")
+	module := flag.String("module", "", "with -replay: module path written into commits that predate go.mod")
+	seed := flag.Int64("seed", 0, "varies generated inputs (for repeated trials)")
+	verbose := flag.Bool("v", false, "log each build, test and probe run with its duration")
 	flag.Parse()
 
 	g := clash.Git{Dir: *repo}
+	if *replay != 0 {
+		runReplay(g, *base, *skip, *replay, *module, *inputs, !*noTests, *workers, *seed, *format, *verbose)
+		return
+	}
 	branches := flag.Args()
 	if *all {
 		out, err := exec.Command("git", "-C", *repo, "branch", "--format=%(refname:short)").Output()
@@ -63,7 +72,10 @@ func main() {
 	}
 	defer ws.Close()
 	opt := clash.DefaultOptions()
-	opt.Inputs, opt.RunTests, opt.Workers = *inputs, !*noTests, *workers
+	opt.Inputs, opt.RunTests, opt.Workers, opt.Seed = *inputs, !*noTests, *workers, *seed
+	if *verbose {
+		opt.Log = logStderr
+	}
 	an := clash.NewAnalyzer(ws, opt)
 
 	var pairs [][2]string
@@ -102,6 +114,58 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+// runReplay replays historical merges and prints one line per merge (or JSON).
+func runReplay(g clash.Git, base string, skip, n int, module string, inputs int, tests bool, workers int, seed int64, format string, verbose bool) {
+	scenarios, err := g.MergeScenarios(base)
+	if err != nil {
+		fail(err)
+	}
+	if skip > 0 {
+		scenarios = scenarios[min(skip, len(scenarios)):]
+	}
+	if n > 0 && len(scenarios) > n {
+		scenarios = scenarios[:n]
+	}
+	fmt.Fprintf(os.Stderr, "replaying %d merges with source changes on both sides\n", len(scenarios))
+	opt := clash.DefaultOptions()
+	opt.Inputs, opt.RunTests, opt.Workers, opt.Seed = inputs, tests, workers, seed
+	if verbose {
+		opt.Log = logStderr
+	}
+	var mu sync.Mutex
+	done := 0
+	results := clash.Replay(g, scenarios, opt, module, func(i int, r *clash.ReplayResult) {
+		mu.Lock()
+		defer mu.Unlock()
+		done++
+		status := "error: " + r.Error
+		if r.Report != nil {
+			status = string(r.Report.Status)
+		}
+		fmt.Fprintf(os.Stderr, "  [%d/%d] %s %-18s %5.1fs  %s\n", done, len(scenarios), r.Merge[:9], status, r.Seconds, r.Subject)
+	})
+	if format == "json" {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(results)
+		return
+	}
+	for _, r := range results {
+		if r.Report == nil || len(r.Report.Findings) == 0 {
+			continue
+		}
+		fmt.Printf("%s  %s\n", r.Merge[:9], r.Subject)
+		for _, f := range r.Report.Findings {
+			fmt.Printf("    %s %s\n", f.Severity, f.Title)
+		}
+	}
+	fmt.Println(clash.ReplaySummary(results))
+}
+
+func logStderr(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "    "+format+"\n", args...)
 }
 
 type multiFlag []string

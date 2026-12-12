@@ -3,16 +3,39 @@ package clash
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Options tune an analysis.
 type Options struct {
-	Inputs   int  // generated inputs per probed function
-	MaxProbe int  // functions probed per pair
-	RunTests bool // run the existing test suites
-	Workers  int  // pairs analysed in parallel
+	Inputs   int   // generated inputs per probed function
+	MaxProbe int   // functions probed per pair
+	RunTests bool  // run the existing test suites
+	Workers  int   // pairs analysed in parallel
+	Seed     int64 // varies input generation, for repeated trials
+
+	// Ablation switches, used to measure what each design choice is worth.
+	// All default to the full method.
+	NoLiterals   bool // random inputs only, no literals from the code
+	NoCallSites  bool // no harvested, amplified or recombined call arguments
+	NoRenames    bool // treat renamed or moved functions as new
+	NoCompFilter bool // report independent compositions (precedence, additive)
+	NoPrefilter  bool // probe every function either branch reaches, not both
+	NoMethods    bool // probe plain functions only
+	MergeGraph   bool // judge interaction on the merge's call graph only, not all four
+	NoShapeProj  bool // compare whole structs, including fields a branch added or removed
+
+	// Log, if set, receives one line per expensive step (for -v).
+	Log func(format string, args ...interface{})
+}
+
+func (a *Analyzer) logf(format string, args ...interface{}) {
+	if a.Opt.Log != nil {
+		a.Opt.Log(format, args...)
+	}
 }
 
 func DefaultOptions() Options { return Options{Inputs: 200, MaxProbe: 40, RunTests: true, Workers: 1} }
@@ -93,6 +116,7 @@ func (a *Analyzer) build(commit, dir string) map[string]string {
 	return a.builds.get(commit, func() map[string]string {
 		unlock := a.WS.Lock(dir)
 		defer unlock()
+		start := time.Now()
 		out := map[string]string{}
 		for _, l := range Languages {
 			if l.Detect(dir) {
@@ -101,6 +125,7 @@ func (a *Analyzer) build(commit, dir string) map[string]string {
 				}
 			}
 		}
+		a.logf("build %s: %d failing units in %s", filepath.Base(dir), len(out), time.Since(start).Round(time.Millisecond))
 		return out
 	})
 }
@@ -141,7 +166,9 @@ func (a *Analyzer) runProbes(label, dir string, probes []*ProbeSpec) (map[string
 	r := a.probes.get(label+"\x00"+dir+"\x00"+string(sum[:]), func() probeRun {
 		unlock := a.WS.Lock(dir)
 		defer unlock()
+		start := time.Now()
 		res, err := languageOf(probes[0].Lang).Run(dir, probes)
+		a.logf("probes %s %s: %d functions in %s (err=%v)", label, filepath.Base(dir), len(probes), time.Since(start).Round(time.Millisecond), err != nil)
 		return probeRun{res, err}
 	})
 	return r.res, r.err
