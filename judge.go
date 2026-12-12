@@ -58,6 +58,11 @@ func at(xs []string, i int) string {
 // plainly independent (one result wins, or the effects add up), which are
 // ignored.
 func Judge(where string, inputs []string, o Outputs) *Finding {
+	return JudgeWith(where, inputs, o, true)
+}
+
+// JudgeWith is Judge with the composition filter optional (for ablation).
+func JudgeWith(where string, inputs []string, o Outputs, compFilter bool) *Finding {
 	found := map[string][]Witness{}
 	total := 0
 	sameEverywhere, anyBoth := true, false
@@ -102,7 +107,7 @@ func Judge(where string, inputs []string, o Outputs) *Finding {
 				bothSame = append(bothSame, w)
 			}
 		default:
-			if m != l && m != r && !additive(w) {
+			if !compFilter || (m != l && m != r && !additive(w)) {
 				found[KindCombined] = append(found[KindCombined], w)
 			}
 		}

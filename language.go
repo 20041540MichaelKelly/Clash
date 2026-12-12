@@ -22,7 +22,7 @@ type Language interface {
 	// Tests runs the test suite and reports each test's outcome.
 	Tests(dir string) testResults
 	// Probe prepares generated inputs for a function, or returns nil.
-	Probe(merged *Code, key string, litDirs []string, n int) *ProbeSpec
+	Probe(merged *Code, key string, cfg ProbeConfig) *ProbeSpec
 	// Run executes probes (all from one group) in a checkout.
 	Run(dir string, probes []*ProbeSpec) (map[string][]string, error)
 }
@@ -67,22 +67,68 @@ func (goLang) Build(dir string) map[string]string {
 	if cmd.Run() == nil {
 		return nil
 	}
-	var keep []string
-	for _, l := range strings.Split(out.String(), "\n") {
-		if strings.HasPrefix(l, "ok ") || strings.HasPrefix(l, "?") || strings.HasPrefix(l, "FAIL") || strings.TrimSpace(l) == "" {
-			continue
+	return goBuildFailures(out.String(), moduleName(dir))
+}
+
+// goBuildFailures splits "go test" output into one error per package, keyed
+// "go:<package dir>", so a package that cannot build (say, a test imports a
+// module that is not available) does not stop the checks of the others.
+func goBuildFailures(out, module string) map[string]string {
+	res := map[string]string{}
+	msgs := map[string][]string{}
+	cur := ""
+	pkgDir := func(importPath string) string {
+		if importPath == module {
+			return "."
 		}
-		keep = append(keep, l)
+		return strings.TrimPrefix(importPath, module+"/")
 	}
-	msg := firstLines(strings.Join(keep, "\n"), 8)
-	if msg == "" {
-		msg = "build failed"
+	for _, l := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(l, "# "):
+			cur = pkgDir(strings.Fields(strings.TrimPrefix(l, "# "))[0])
+		case strings.HasPrefix(l, "FAIL\t"):
+			f := strings.Fields(l)
+			if len(f) >= 3 && (f[2] == "[setup" || f[2] == "[build") {
+				d := pkgDir(f[1])
+				res["go:"+d] = ""
+			}
+			cur = ""
+		case strings.HasPrefix(l, "ok ") || strings.HasPrefix(l, "?") || strings.TrimSpace(l) == "":
+		default:
+			if cur != "" {
+				msgs[cur] = append(msgs[cur], l)
+			} else if strings.Contains(l, ".go:") {
+				// "dir/file.go:3:2: ..." without a header (setup errors).
+				d := pathDir(strings.SplitN(l, ":", 2)[0])
+				msgs[d] = append(msgs[d], l)
+			}
+		}
 	}
-	return map[string]string{"go.mod": msg}
+	for d, m := range msgs {
+		res["go:"+d] = firstLines(strings.Join(m, "\n"), 8)
+	}
+	if len(res) == 0 {
+		res["go:."] = "build failed"
+	}
+	for k, v := range res {
+		if v == "" {
+			res[k] = "build failed"
+		}
+	}
+	return res
+}
+
+func pathDir(file string) string {
+	file = strings.TrimPrefix(file, "./")
+	if i := strings.LastIndex(file, "/"); i >= 0 {
+		return file[:i]
+	}
+	return "."
 }
 
 func (goLang) Tests(dir string) testResults {
-	cmd := exec.Command("go", "test", "-count=1", "-json", "./...")
+	cmd := exec.Command("go", "test", "-count=1", "-timeout=5m", "-json", "./...")
 	cmd.Dir = dir
 	cmd.Env = goEnv()
 	var out bytes.Buffer
@@ -129,34 +175,18 @@ func cleanTestOutput(s string) string {
 	return firstLines(strings.Join(keep, "\n"), 3)
 }
 
-func (goLang) Probe(merged *Code, key string, litDirs []string, n int) *ProbeSpec {
+func (goLang) Probe(merged *Code, key string, cfg ProbeConfig) *ProbeSpec {
 	if s := merged.Symbols[key]; s == nil || s.Lang == "ts" {
 		return nil
 	}
-	return BuildProbe(merged, key, litDirs, n)
+	return BuildProbe(merged, key, cfg)
 }
 
 // Run runs a package's probes together; if the probe file does not compile
 // in this version, each function is retried alone so one bad probe cannot
 // hide the rest.
 func (goLang) Run(dir string, probes []*ProbeSpec) (map[string][]string, error) {
-	res, err := RunProbes(dir, probes)
-	if err == nil || len(probes) <= 1 {
-		return res, err
-	}
-	res = map[string][]string{}
-	var firstErr error
-	for _, p := range probes {
-		one, err := RunProbes(dir, []*ProbeSpec{p})
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		res[p.rk()] = one[p.rk()]
-	}
-	return res, firstErr
+	return RunProbes(dir, probes)
 }
 
 // ---- TypeScript / JavaScript (Node) ----
@@ -168,8 +198,8 @@ func (tsLang) Detect(dir string) bool             { return HasNode(dir) }
 func (tsLang) Build(dir string) map[string]string { return NodeLoadErrors(dir) }
 func (tsLang) Tests(dir string) testResults       { return NodeTests(dir) }
 
-func (tsLang) Probe(merged *Code, key string, _ []string, n int) *ProbeSpec {
-	return BuildTSProbe(merged, key, n)
+func (tsLang) Probe(merged *Code, key string, cfg ProbeConfig) *ProbeSpec {
+	return BuildTSProbe(merged, key, cfg)
 }
 
 func (tsLang) Run(dir string, probes []*ProbeSpec) (map[string][]string, error) {

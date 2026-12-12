@@ -12,6 +12,11 @@ or quietly charge customers twice. Today you find out after the second merge.
 Clash merges every pair of open branches **in memory** and tells you, before
 anyone clicks merge.
 
+📄 **Paper:** [Clash: Finding Pull Requests That Break Each Other, with Inputs
+Taken from the Project Itself](paper/clash.pdf). On 20 labelled scenarios it
+finds every broken merge with no false alarms; replaying 143 real merges from
+10 Go projects it raised no false alarms at a median of 8.3 s per merge.
+
 | Layer | What it catches | Go | TypeScript / Node / Next.js | SQL / Prisma |
 |---|---|---|---|---|
 | ⊘ git | git can't merge the files (reported for completeness, never fails the check) | ✓ | ✓ | ✓ |
@@ -96,14 +101,30 @@ What it found:
    re-exports, barrels, default and namespace imports, and `@/` aliases). It
    diffs declarations (comments and formatting ignored) and keeps only
    functions that reach a change from *both* branches.
-2. **Probe.** For each candidate it generates ~200 inputs from the parameter
-   types (Go types; TS unions like `'indoor' | 'outdoor'`, interfaces, arrays,
-   optional fields), seeded with literals from the code. It runs the identical
-   calls on **main, left, right and the merge**. Go uses a throwaway test file.
-   TS/JS uses a Node runner with built-in type stripping (async results are
-   awaited, outputs serialised with sorted keys, throws recorded). Outputs
-   that differ between two runs are discarded.
-3. **Judge** each input with the semantic merge rule of Horwitz, Prins & Reps
+   Interaction is judged on the call graphs of all four versions, so a
+   branch that stops calling a helper the other branch fixed still counts.
+2. **Inputs from the project itself.** For each candidate Clash builds ~200
+   inputs, best first:
+   - **call sites:** argument lists that real calls in the code and tests
+     pass, each number ±1, and arguments recombined across calls
+     (`Cost("EU-NORTH", 2)` + `Cost("US", 35)` → `Cost("EU-NORTH", 35)`);
+   - **conditions:** the values each parameter is compared with (followed
+     through calls, named constants and map lookups), at, around and well
+     inside each boundary, combined per parameter (Go);
+   - **types:** values generated from the parameter types (Go types; TS
+     unions like `'indoor' | 'outdoor'`, interfaces, arrays, optional
+     fields), mixed with every literal in the package.
+3. **Probe.** The identical calls run on **main, left, right and the merge**.
+   Go methods get receivers from the zero value, the package's constructors or
+   a literal, and the receiver's state is recorded after the call. Values are
+   printed deterministically (pointers followed, map keys sorted) and only
+   fields every version has are compared, so adding a field is not a
+   behaviour change. Go probes are one small function per call, run with a
+   1 s limit each; a call that exits or hangs the process is recorded and the
+   rest continue. TS/JS uses a Node runner (async results awaited, outputs
+   serialised with sorted keys, throws recorded). Outputs that differ between
+   two runs are discarded.
+4. **Judge** each input with the semantic merge rule of Horwitz, Prins & Reps
    (1989): keep whatever one branch changed, keep main where neither did.
    - **duplicate** (both made the same change; merge applies it twice),
      **lost** (a branch's change vanishes), **unexpected**: breakages
@@ -193,7 +214,9 @@ jobs:
   them; `CREATE TYPE`, foreign-key `ADD CONSTRAINT` and extensions are skipped
   with a note. MySQL-specific syntax is not supported. A production version
   would replay in a disposable Postgres/MySQL container.
-- **Go:** methods, pointers, interfaces and generics are not probed.
+- **Go:** generic functions are not probed, and parameters of pointer,
+  interface, function or channel types, or types from other packages, are not
+  generated. Condition seeding is Go only.
 - Generated inputs give evidence, not proof: every reported witness is real,
   but silence is not a guarantee.
 - Side effects (network, files, global state) are not modelled.
@@ -242,6 +265,27 @@ is in [docs/RESEARCH.md](docs/RESEARCH.md).
 - **Merge queues** (GitHub, Mergify, Bors): test the next merge, one at a
   time, after approval.
 
+## Replaying history
+
+`clash -replay N` runs a repository's last *N* two-parent merges (`-1` for all)
+through Clash, as if each pair of parents were open pull requests, and shows
+what Clash would have said. `-module` gives commits from before Go modules a
+`go.mod`, and `-v` logs every build, test and probe run with its duration.
+
+```bash
+clash -repo ~/src/pflag -base master -replay -1 -module github.com/spf13/pflag
+```
+
+## Research
+
+- [`paper/clash.pdf`](paper/clash.pdf): design, ClashBench ablation, replay of
+  143 merges. `paper/data/` has the raw results and
+  `python3 paper/scripts/analyze.py` recomputes every number in it.
+- **ClashBench** ([`bench/`](bench/)): 20 small merges, 12 broken and 8 fine,
+  each checked by an oracle run on the real `git merge`
+  (`go test ./bench`). `go run ./cmd/clashbench -configs all -seeds 5`
+  reruns the ablation.
+
 ## Website
 
 The project page lives in [`site/`](site/): static HTML, no build step. It
@@ -260,13 +304,18 @@ git.go        in-memory merges, lockfile/package.json resolution, checkouts
 jsonmerge.go  three-way JSON merge
 gocode.go     Go declarations, call graph, rename detection, ParseRepo
 ts.go         TypeScript/JavaScript lexer, declarations, imports, references
-probe.go      Go input generation and probe tests
+probe.go      Go input generation, receivers, probe harness and runner
+seeds.go      call-site seeding (harvest, amplify, recombine)
+conditions.go condition seeding (comparisons, constants, map keys, callees)
+replay.go     replaying a repository's past merges
 tsprobe.go    TypeScript input generation; Node probe runner
 node.go       Node helpers: resolver hook, probe runner, load check, TAP, SQLite
 sql.go        migrations: discovery, replay, three-way schema check, Prisma
 report.go     grid, terminal details, PR comment / job summary
 action.yml    GitHub Action      .github/workflows/clash.yml  runs it on every PR
 cmd/clash     CLI                cmd/mkdemo                   demo repositories
+bench/        ClashBench         cmd/clashbench               ablation runner
+paper/        the paper, its data and analysis scripts
 ```
 
 ## License

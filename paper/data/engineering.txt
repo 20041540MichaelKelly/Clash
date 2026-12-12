@@ -1,0 +1,11 @@
+Measurements behind the engineering notes in Section 5 (2 CPU cores, Go 1.24.7).
+
+Compile time of a generated probe file with 8,000 calls (go test -c):
+  one test function holding 8,000 closures:        296 s (real 4m56.2s)
+  8,000 top-level functions plus a table of calls:   2.2 s
+Probe run on gorilla/websocket merge afffb15 (15 functions, one version):
+  resume re-running finished calls:   85.7 s
+  resume skipping finished calls:      3.4 s
+spf13/pflag pair 53c3173f5398 x 7c5dfa5af087 (whole pair, -j 1):
+  closures + per-function fallback:   did not finish in 400 s
+  after both changes:                 28.3 s

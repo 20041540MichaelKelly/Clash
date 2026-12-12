@@ -124,7 +124,7 @@ export async function later(n: number): Promise<{ n: number; at: string }> { ret
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := BuildTSProbe(c, "ts:src/price.ts#price", 60)
+	p := BuildTSProbe(c, "ts:src/price.ts#price", ProbeConfig{Inputs: 60, Dirs: []string{dir}, Literals: true, CallSites: true})
 	if p == nil {
 		t.Fatal("price should be probeable")
 	}
@@ -132,7 +132,7 @@ export async function later(n: number): Promise<{ n: number; at: string }> { ret
 	if !strings.Contains(joined, `"indoor"`) || !strings.Contains(joined, `"member":true`) {
 		t.Errorf("inputs should follow the declared types: %v", p.Inputs[:3])
 	}
-	q := BuildTSProbe(c, "ts:src/price.ts#later", 10)
+	q := BuildTSProbe(c, "ts:src/price.ts#later", ProbeConfig{Inputs: 10, Literals: true})
 	res, err := RunTSProbes(dir, []*ProbeSpec{p, q})
 	if err != nil {
 		t.Fatalf("node probe run: %v", err)

@@ -1,0 +1,452 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[a4paper,margin=18mm,columnsep=6mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage{pifont}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{clashA}{HTML}{1F5FAD}
+\definecolor{clashB}{HTML}{C0504D}
+\pgfplotsset{clashA/.style={color=clashA,mark=*,thick}, clashB/.style={color=clashB,mark=square*,thick,dashed}}
+\newcommand{\ok}{\ding{51}}
+\newcommand{\no}{\ding{55}}
+\makeatletter
+% LaTeX's \input is not expandable, which breaks rules inside tables.
+\newcommand{\rows}[1]{\@@input #1 }
+\makeatother
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,keepspaces=true,frame=none,xleftmargin=1em}
+
+\input{generated/numbers}
+
+\title{\textbf{Clash: Finding Pull Requests That Break Each Other,\\ with Inputs Taken from the Project Itself}}
+\author{Michael Kelly\\ \small\url{https://github.com/20041540MichaelKelly/Clash}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Two pull requests can each pass review and continuous integration, merge without a textual conflict, and still be broken together: the merge fails to build, a test fails, a database migration collides, or a function silently does the wrong thing.
+We present \emph{Clash}, an open-source tool that checks every pair of open pull requests before either is merged.
+For each pair it builds the merge in memory and checks it in layers: per-package builds, migration replay, the existing tests, and \emph{behavioural probing}, which runs the functions both changes reach on the base, both branches and the merge, and applies the semantic conflict-freedom condition of Horwitz, Prins and Reps and SafeMerge to the observed outputs.
+The paper's main technical contribution is how those inputs are chosen.
+Random inputs rarely satisfy the conditions under which two changes collide, so Clash takes inputs from the project itself: \emph{call-site seeding} harvests the arguments real calls pass, amplifies them and recombines them across call sites, and \emph{condition seeding} reads the values each parameter is compared with, through calls, named constants and map lookups, and combines boundary values per parameter.
+Further design choices make the comparison of four program versions sound in practice: methods are probed through receivers built from constructors and compared by their state, outputs are printed deterministically and restricted to fields all versions share, and interaction is judged on the union of the four call graphs.
+On ClashBench, \nScenarios{} labelled scenarios whose labels are checked by oracles run on the real \texttt{git} merge, the full method is correct in all \nFullRuns{} of its runs (\fullTP/\fullPos{} conflicts found, \fullFP/\fullNeg{} false alarms), and an ablation over \nAblationRuns{} runs shows that each design choice is needed for the scenarios it targets; random inputs alone find \randRecall\% of the conflicts at any input budget.
+Replaying all \nMerges{} two-sided merges in the histories of \nRepos{} Go projects, Clash produced no false alarms, probed \nProbedFns{} functions, and took a median of \medSec\,s per merge.
+The replay also exposed, and we fixed, defects that only real code revealed.
+\end{abstract}
+
+\section{Introduction}
+
+Pull-request workflows check each change in isolation: a branch is reviewed and tested against the base it was cut from.
+When two branches are open at once, nothing checks them \emph{together} until one is merged and the other is rebased, or until both are merged and production breaks.
+Git reports a conflict only when the two branches edit overlapping lines.
+As many as 10 to 20 percent of merge attempts have been reported to end in such a textual conflict~\cite{ghiotto20}; the merges that git accepts can still fail to build, fail tests~\cite{brun13,shen23}, or interfere at run time~\cite{hpr89,sousa18,dasilva24}.
+Shen et al., who mined 208 Java repositories, found that build and test conflicts are harder to detect and resolve than textual ones, while tools focus on textual conflicts~\cite{shen23}.
+
+Parallel work is becoming the norm.
+In a 2026 study of pull requests opened by AI coding agents on GitHub, 79.4\% of agent pull requests were open at the same time as another agent's, and replaying 747 pairs found textual conflicts in 19.8\% of same-agent pairs and 41.7\% of cross-agent pairs~\cite{xu26}.
+Textual conflicts are the visible part; semantic ones go unreported.
+
+Speculative analysis showed that merging ahead of time, building and testing the result, gives developers early warning of conflicts~\cite{brun11,brun13}.
+Clash applies the idea to every pair of open pull requests and extends it beyond build and test failures to behaviour.
+Behavioural conflicts are defined by Horwitz, Prins and Reps~\cite{hpr89} and made checkable by SafeMerge~\cite{sousa18}: the merge must keep each branch's change and add nothing neither branch made.
+SafeMerge proves it statically; SAM checks it with generated unit tests~\cite{dasilva24}.
+Clash checks it by running the four versions---base, left, right and merge---on the same inputs and comparing outputs, a form of differential testing~\cite{mckeeman98}.
+
+Whether such a check finds anything depends on the inputs.
+A conflict typically hides behind a conjunction of conditions (a Nordic zone \emph{and} more than 30\,kg; Norway \emph{and} at least 27{,}500 cents \emph{and} not a business) that random inputs almost never satisfy.
+Our main observation is that the project already contains the inputs that matter: its own calls and its own conditions.
+
+\paragraph{Contributions.}
+\begin{itemize}\setlength\itemsep{0pt}
+\item \textbf{Clash}, a pairwise speculative merge checker for Go and TypeScript/JavaScript projects with SQL and Prisma migrations, delivered as a command-line tool and a GitHub Action that comments on each pull request (Sections~\ref{sec:approach}--\ref{sec:impl}).
+\item \textbf{Input seeding from the project}: call-site seeding (harvest, amplification, recombination) and interprocedural condition seeding (Section~\ref{sec:inputs}).
+\item \textbf{Sound observation across four versions}: method probing with constructed receivers and recorded state, deterministic deep printing restricted to shared fields, and interaction over the union of four call graphs (Section~\ref{sec:observe}).
+\item \textbf{An evaluation} on ClashBench, \nScenarios{} scenarios with executable ground truth and an ablation of ten design choices, and on a replay of \nMerges{} historical merges from \nRepos{} open-source Go projects (Section~\ref{sec:eval}).
+\end{itemize}
+Clash, ClashBench, the replay mode, all raw results and the scripts that compute every number in this paper are open source.
+
+\section{Background and related work}\label{sec:related}
+
+\paragraph{Conflict classes.}
+Brun et al.\ distinguish textual conflicts from \emph{higher-order} ones that appear when the merge is built and tested~\cite{brun11,brun13}; we add database conflicts (migrations that fail together) and behavioural conflicts that no existing test exposes.
+Merges that git accepts are the subject of this paper.
+
+\paragraph{Speculative and awareness tools.}
+Crystal merges developers' repositories in the background and reports textual, build and test conflicts~\cite{brun11,brun13}.
+ConE, deployed on 234 repositories at Microsoft, flags pull requests that concurrently edit the same files~\cite{maddila22}, and Accioly et al.\ measured how well edits to the same or to directly dependent methods predict conflicts across 5{,}647 merge scenarios from 45 Java projects~\cite{accioly18}.
+These tools warn of \emph{risk}; Clash reports a conflict only with a witness.
+
+\paragraph{Semantic conflict detection.}
+Horwitz, Prins and Reps defined non-interference of program variants and an algorithm to integrate them~\cite{hpr89}.
+SafeMerge verifies semantic conflict-freedom of merges with relational reasoning and was evaluated on 52 real merge scenarios~\cite{sousa18}.
+SAM generates unit tests with EvoSuite and Randoop as partial specifications of each change and runs them on the merge, evaluated on more than 80 pairs of changes from 51 merge scenarios~\cite{dasilva24}.
+Static analyses detect interference between the two changes without running them~\cite{jesus23}, and RefFilter removes reports caused by behaviour-preserving refactorings~\cite{lira25}.
+Clash is dynamic like SAM but compares outputs across four versions rather than checking generated assertions, and it adopts RefFilter's insight by mapping renamed and moved functions back to their old names.
+
+\paragraph{Merging and structured merge.}
+Structured merge tools such as Spork reduce spurious textual conflicts by merging syntax trees~\cite{larsen23}.
+They are complementary: Clash starts where a merge succeeds.
+
+\paragraph{Test input generation.}
+Random testing improves when it builds inputs from previously constructed objects, as Randoop does with feedback-directed method sequences~\cite{pacheco07}.
+Execution-based test data generation searches for inputs that drive a program down selected branches~\cite{korel90}, and boundary-value analysis tests values on, above and beneath the edges of input domains~\cite{myers79}.
+Test amplification derives new tests from existing ones by mutating their input values~\cite{danglot19}.
+Closest in spirit, SENSOR detects semantic conflicts between versions of a library on a classpath; its authors found that random inputs rarely expose them and synthesised tests from ingredients of the project under test~\cite{wang21}.
+Clash's seeding (Section~\ref{sec:inputs}) brings these ideas to merge checking, where the aim is not coverage of one program but inputs on which two changes meet.
+
+\section{Approach}\label{sec:approach}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=center, font=\small, minimum height=9mm, inner sep=3pt, fill=white},
+  stage/.style={box, fill=clashA!8},
+  arr/.style={-{Stealth[length=2mm]}, thick}]
+\node[box] (prs) {open pull\\requests};
+\node[box, right=7mm of prs] (pairs) {every pair\\$(L,R)$};
+\node[box, right=7mm of pairs] (merge) {in-memory merge\\\footnotesize\texttt{git merge-tree}};
+\node[stage, right=7mm of merge] (build) {build\\\footnotesize per package};
+\node[stage, right=5mm of build] (db) {database\\\footnotesize migrations};
+\node[stage, right=5mm of db] (tests) {tests\\\footnotesize existing suites};
+\node[stage, right=5mm of tests] (beh) {behaviour\\\footnotesize probes};
+\draw[arr] (prs) -- (pairs); \draw[arr] (pairs) -- (merge); \draw[arr] (merge) -- (build);
+\draw[arr] (build) -- (db); \draw[arr] (db) -- (tests); \draw[arr] (tests) -- (beh);
+\node[box, below=6mm of merge, font=\footnotesize] (text) {textual conflict: reported, deeper checks wait};
+\draw[arr, dashed] (merge) -- (text);
+\node[box, below=6mm of beh, font=\footnotesize, anchor=north east, xshift=8mm] (rep) {report: break / review / safe, with witnesses};
+\draw[arr] (beh.south) -- (beh.south |- rep.north);
+\end{tikzpicture}
+\caption{Clash's pipeline. Stages run cheapest first; a stage that makes later ones meaningless (the merge does not build) stops the pipeline.}
+\label{fig:pipeline}
+\end{figure*}
+
+Figure~\ref{fig:pipeline} shows the pipeline.
+For a pair of branches $L$ and $R$ with merge base $B$, Clash computes the merge $M$ in memory with \texttt{git merge-tree}.
+Lockfiles are resolved by taking one side and \texttt{package.json} files are merged as JSON, so that dependency bumps on both branches do not hide everything else.
+A textual conflict is reported as information and ends the analysis of that pair.
+Otherwise Clash checks out the four versions $B$, $L$, $R$ and $M$ and runs four stages, each of which emits findings of one of three severities: \emph{break} (the merge is wrong), \emph{review} (the changes interact in a way a person should confirm) and \emph{info}.
+
+\paragraph{Build.} Each Go package and each TypeScript/JavaScript module is built (or loaded) in all versions.
+A unit that fails only in $M$, while every branch that has it builds it, is a build conflict.
+Units that are already broken on a branch are skipped, per package, rather than disabling the stage.
+
+\paragraph{Database.} Migration directories are replayed in order into an in-memory SQLite database for each version; a migration that fails only on the merge, or a Prisma schema that defines a field twice or drops a field still in use, is a database conflict.
+
+\paragraph{Tests.} The existing test suites run on all versions; a test that passes on each branch that has it and fails on the merge is a test conflict.
+
+\paragraph{Behaviour.} Most semantic conflicts are not covered by any test.
+Clash selects the functions both changes can affect (Section~\ref{sec:interaction}), generates inputs for them (Section~\ref{sec:inputs}), runs each input on all four versions, and judges the outputs (Section~\ref{sec:judge}).
+
+\subsection{Which functions interact}\label{sec:interaction}
+
+Let $C_L$ and $C_R$ be the functions each branch changed, compared by a fingerprint of their syntax with comments removed.
+A function \emph{reaches} a change if it is the changed function or calls it, directly or transitively, in the name-based call graph.
+Clash probes the functions that reach both $C_L$ and $C_R$.
+The reachability is computed over the \emph{union} of the call graphs of all four versions, not the merge's alone: a branch that stops calling a helper the other branch fixed (inlining it, for example) leaves no edge to the fix in $M$, but the edge still exists in $B$.
+This is the lost-update pattern in scenario \textsf{lost-refactor}, which a merge-only graph misses (Section~\ref{sec:eval}).
+Functions changed by a branch are probed first, and at most 40 functions are probed per pair.
+
+\subsection{Judging outputs}\label{sec:judge}
+
+For an input $x$, let $b, l, r, m$ be the outputs of $B, L, R, M$.
+SafeMerge's conflict-freedom condition~\cite{sousa18} requires that where $L$ changed the behaviour ($l \neq b$) the merge keeps it, likewise for $R$, and where neither changed it the merge does too.
+Table~\ref{tab:judge} lists how Clash classifies violations.
+Inputs on which $B$ or $M$ disagree with themselves on a second run are discarded, which removes outputs that depend on clocks, randomness or map order.
+
+\begin{table}[t]
+\centering\small
+\caption{How the judge classifies an input $x$ with outputs $b,l,r,m$.}
+\label{tab:judge}
+\begin{tabularx}{\columnwidth}{@{}>{\raggedright\arraybackslash}p{15mm}>{\raggedright\arraybackslash}p{27mm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Case & Condition & Finding \\
+\midrule
+neither changed & $l=r=b$, $m\neq b$ & unexpected (break)\\
+one side changed & $l\neq b=r$, $m=b$ & lost (break)\\
+ & $l\neq b=r$, $m\notin\{b,l\}$ & interference (review)\\
+both, same & $l=r\neq b$, $m\neq l$ & duplicate (break) if $l=r$ on every input either branch changed; else stacked (review)\\
+both, differently & $l\neq r$, $m\notin\{l,r\}$, not additive & combined (review)\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Two filters keep the review findings about real interaction.
+A \emph{precedence} composition, where on each input the merge agrees with one of the branches ($m\in\{l,r\}$), is how independent changes normally combine (a special case on one branch, a new general rule on the other).
+An \emph{additive} composition, where numeric outputs satisfy $m-b=(l-b)+(r-b)$, is two independent effects adding up (a coupon and a service charge).
+Neither is reported.
+Witnesses are ranked so that short inputs with small whole numbers come first, because a reviewer must be able to check them by hand.
+
+\subsection{Where inputs come from}\label{sec:inputs}
+
+For each probed function Clash generates up to $n$ inputs (default 200) in three tiers, in this order.
+
+\paragraph{Call-site seeding.}
+Like SENSOR~\cite{wang21}, Clash takes its first inputs from the project.
+It searches every source and test file of $B$, $L$ and $R$ for calls to the probed function---\texttt{f(\dots)} in its package, \texttt{pkg.f(\dots)} elsewhere, and \texttt{x.f(\dots)} for methods---and keeps argument lists whose arguments are all literals of the parameter's type (in Go, including composite literals of the package's types; in TypeScript, JSON-like literals).
+The harvested lists come first.
+Following test amplification~\cite{danglot19}, every numeric argument is then varied by $\pm 1$.
+Finally, arguments are \emph{recombined}: per parameter, Clash pools the values seen at any call site and draws combinations, up to a quarter of the budget.
+A test that calls \texttt{Cost("EU-NORTH", 2)} and another that calls \texttt{Cost("US", 35)} together yield \texttt{Cost("EU-NORTH", 35)}.
+
+\paragraph{Condition seeding.}
+In the spirit of branch-directed test data generation~\cite{korel90} and boundary-value analysis~\cite{myers79}, Clash reads the conditions of the probed function in all four versions and, for each parameter, collects the values it is compared with in \texttt{==}, \texttt{!=}, \texttt{<}, \texttt{<=}, \texttt{>}, \texttt{>=} and \texttt{switch} cases.
+Three extensions matter on real code: a parameter passed unchanged to another function of the module is followed into it (two calls deep), named constants of any package of the module are resolved to their values, and an index into a map literal (\texttt{rates[country]}) counts as a multi-way branch on its keys.
+For an integer compared with $v$, the candidates are $v$, $v\pm1$, and, for orderings, a nominal value inside each side ($v/2$ and $2v$); booleans contribute both values.
+Candidates are combined per parameter---exhaustively when the product fits a quarter of the budget, otherwise by sampling---and a parameter no condition constrains takes values that real calls pass for it, or a generated value.
+
+\paragraph{Literal seeding and random values.}
+The remaining inputs are generated from the parameter types, drawing strings and numbers from a fixed pool of edge cases mixed with every literal written in the package, as in Clash's earlier versions.
+
+\subsection{What is observed}\label{sec:observe}
+
+Comparing four versions of a function is only meaningful if the same observation means the same thing in each.
+
+\paragraph{Methods and receivers.}
+In Go, most code is methods.
+Following Randoop's construction of objects from earlier calls~\cite{pacheco07}, Clash builds a receiver for each call in one of three ways, in rotation: the zero value, the result of one of the package's constructors (a function returning \texttt{T} or \texttt{*T}, optionally with an error, whose arguments can be generated), or a generated literal of \texttt{T}.
+A literal is only used when \texttt{T} has no constructor and is declared identically in all four versions, because a literal of a struct a branch changed does not compile everywhere.
+After the call, Clash records the receiver's state alongside the results, so a method that only mutates its receiver (\texttt{Add} on a cart) can be compared.
+
+\paragraph{Deterministic, shared observations.}
+Results and state are printed by a reflective printer that follows pointers with a cycle guard instead of printing addresses, sorts map keys, reads unexported fields, and replaces long outputs by a prefix and a hash.
+For struct types of the probed package it prints only the fields \emph{all four versions declare}: a field one branch adds or removes changes the shape of the value, not its behaviour.
+Section~\ref{sec:eval} shows the false alarm this prevents on real code.
+
+\paragraph{Renames.}
+A function a branch renamed or moved, recognised by an identical body fingerprint, is called by its old name in the versions that predate the change, so a refactoring on one branch is not reported as interference with the other~\cite{lira25}.
+
+\section{Implementation}\label{sec:impl}
+
+Clash is written in Go (about 8{,}200 lines, including the benchmark and demo generators, plus 1{,}500 lines of tests).
+Go code is parsed with the standard library; TypeScript and JavaScript with a small purpose-built lexer and parser, and run by Node.js with its built-in TypeScript support; migrations run in Node's built-in SQLite.
+Pairs are analysed in parallel with per-version caches, so a branch or merge base that appears in many pairs is built and tested once.
+On a demo repository with 10 branches (45 pairs), two workers on two cores take 10.9\,s instead of 17.4\,s, with identical results.
+A composite GitHub Action fetches the open pull requests, runs Clash with the current one in focus, writes the report to the job summary, and keeps one comment per pull request up to date.
+\texttt{clash -replay} replays the two-parent merges of a repository's history through the same pipeline; for history that predates Go modules it writes a \texttt{go.mod}, inferring the import path the code used for itself.
+
+\paragraph{The probe harness.}
+Probes for one package and version are generated into a single test file, compiled once and run.
+Three engineering details turned out to decide whether this works on real code:
+\begin{itemize}\setlength\itemsep{0pt}
+\item \emph{Compile time.} The Go compiler's cost grows faster than linearly with the size of a function. A generated test function holding 8{,}000 calls as closures took 296\,s to compile; the same calls as 8{,}000 small top-level functions with a table took 2.2\,s.
+\item \emph{Isolation.} Each call runs with a one-second limit; a function that times out twice is not called again. A call that ends the process (\texttt{os.Exit}, a panic in another goroutine) is recorded as a crash and the binary is re-run, skipping every call that already has a result. Probes that fail to compile are traced to their lines and dropped individually.
+\item \emph{Old code.} The harness avoids recent language features (such as \texttt{any}), so it compiles in modules that declare an old Go version; a test checks this with \texttt{go 1.12}.
+\end{itemize}
+
+\section{Evaluation}\label{sec:eval}
+
+We ask four questions.
+\textbf{RQ1}: does each design choice contribute, and does the full method find conflicts without false alarms?
+\textbf{RQ2}: how does detection depend on the input budget?
+\textbf{RQ3}: what does Clash cost, and how noisy is it, on real merges?
+\textbf{RQ4}: what did real code reveal that constructed scenarios did not?
+
+\paragraph{Setup.}
+All experiments ran Clash at commit \texttt{d9d00e5} on a two-core Linux machine with Go~1.24.7 and Node.js~22.23.5, with default options (200 inputs, at most 40 probed functions per pair, tests on).
+Raw results and the scripts that compute every number reported here are in the repository under \texttt{paper/}.
+
+\subsection{ClashBench}
+
+ClashBench (Table~\ref{tab:scenarios}) has \nPos{} broken merges and \nNeg{} merges that are fine.
+Each is a small repository with a base commit and two branches that git merges without a textual conflict.
+The broken merges cover the conflict classes of Section~\ref{sec:related} and one scenario per input mechanism; the fine merges each target a source of false alarms.
+We wrote the scenarios ourselves to exercise specific mechanisms, so ClashBench shows whether a mechanism works and what it costs, not how often such conflicts occur.
+
+Labels are checked independently of Clash.
+For each scenario an \emph{oracle} encodes the intended combined behaviour as an executable check: for a broken merge it must pass on the left branch and fail on the real \texttt{git merge}; for a fine merge it must pass on the merge; build, test and database scenarios use \texttt{go build}, \texttt{go test} and a migration run.
+This check caught one of our own mistakes: in an early version of \textsf{conjunction-vat} both branches inserted the identical block at the same place, so git merged them into one copy and the merge was correct.
+Clash had reported no conflict in every run; the label was wrong.
+We corrected the scenario, voided the ablation run made with it, and repeated all runs.
+
+\begin{table*}[t]
+\centering\small
+\caption{ClashBench scenarios. ``Layer'' is where a broken merge must be reported.}
+\label{tab:scenarios}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Scenario & Layer & What it exercises \\
+\midrule
+\rows{generated/tab_scenarios.tex}
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{RQ1: Ablation}
+
+We ran the full method and ten variants, each removing one design choice, on every scenario with \nSeeds{} random seeds (\nAblationRuns{} runs).
+A broken merge counts as found only if Clash reports it at the right layer; a fine merge counts as a false alarm if Clash reports break or review.
+Table~\ref{tab:ablation} gives the results; the appendix gives them per scenario.
+
+\begin{table*}[t]
+\centering\small
+\caption{Ablation on ClashBench, \nSeeds{} seeds per scenario. ``Found'': broken merges reported at the right layer; ``False'': fine merges reported as break or review; ``Probed'': functions probed per seed across all scenarios.}
+\label{tab:ablation}
+\begin{tabularx}{\textwidth}{@{}lccccX@{}}
+\toprule
+Configuration & Found & False & Mean s & Probed & Scenarios it gets wrong \\
+\midrule
+\rows{generated/tab_ablation.tex}
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+The full method found every broken merge and raised no false alarm in any run, and no result depended on the seed (\nSeedDependent{} scenario--configuration cells varied across seeds).
+Each removal costs exactly the scenarios built for it:
+without call-site seeding the three Nordic scenarios are missed, because whether a zone is Nordic is decided by a prefix test in another package, which neither the shipping package's literals nor its conditions expose;
+without condition seeding \textsf{conjunction-vat} is missed, because the duplicate relief only shows for Norway, at least 27{,}500 cents and not a business, and 27{,}500 is written nowhere in the code---it is reached only by the nominal value $2\times25{,}000$;
+without method probing \textsf{dup-method} is missed;
+and with interaction judged on the merge's call graph alone \textsf{lost-refactor} is missed.
+On the other side, without rename mapping, the composition filters or shared-field projection, the corresponding fine merges are reported.
+Random inputs alone find \randTP/\fullPos{} (\randRecall\%).
+
+Literal seeding made no difference: \textsf{literal-map}, built so that the trigger appears only as a map key, is also found by condition seeding, which treats map lookups as branches.
+Probing every function either change reaches, instead of those both reach, found nothing more and took \prefilterSlowdown\% longer per scenario; on real merges the filter matters more (RQ3).
+
+\subsection{RQ2: Input budget}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=\columnwidth, height=46mm, xmode=log, log basis x=10,
+  xtick={10,25,50,100,200}, xticklabels={10,25,50,100,200},
+  xlabel={inputs per function}, ylabel={broken merges found (\%)},
+  ymin=40, ymax=105, legend pos=south east, legend style={font=\footnotesize},
+  tick label style={font=\footnotesize}, label style={font=\small}, grid=major, grid style={gray!20}]
+\input{generated/fig_budget}
+\legend{full method, random inputs only}
+\end{axis}
+\end{tikzpicture}
+\caption{Detection on ClashBench by input budget (\budgetSeeds{} seeds). No configuration raised a false alarm at any budget.}
+\label{fig:budget}
+\end{figure}
+
+Figure~\ref{fig:budget} varies the number of inputs per function.
+The full method reaches every broken merge from \budgetFullAt{} inputs; at 10 and 25 it finds \budgetLowRecall\%, missing \textsf{conjunction-vat} because a quarter of the budget is too small to hold every combination of its candidate values.
+Random inputs stay at \budgetRandom\% from 10 to 200 inputs: the missing conflicts are not rare, they are unreachable without knowing the values.
+Run time hardly depends on the budget (\budgetSecLow\,s to \budgetSecHigh\,s per scenario), because compiling the probes, not running them, dominates.
+
+\subsection{RQ3: Replaying real merges}
+
+ClashBench has a known answer but was built by us.
+To measure cost and false alarms on code we did not write, we replayed the histories of \nRepos{} popular Go repositories (Table~\ref{tab:replay}).
+From each we took every merge commit with exactly two parents, a unique merge base, and non-test source changes on both sides: \nMerges{} merges in total.
+For each, Clash analysed the two parents as if they were open pull requests.
+These merges were accepted by their maintainers; we do not know which, if any, were semantically broken, so the replay measures noise and cost, not recall.
+
+\begin{table*}[t]
+\centering\small
+\caption{Replay of historical merges. Git: textual conflict; Indep.: no function reaches both changes; Clean: interacting functions, nothing found; Flag: break or review findings; Probed: functions probed; s: median seconds per merge.}
+\label{tab:replay}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Repository & Merges & Git & Indep. & Clean & Flag & Probed & s \\
+\midrule
+\rows{generated/tab_replay.tex}
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Clash raised \textbf{no false alarm}: \nBreak{} break and \nReview{} review findings over \nMerges{} merges.
+\nGit{} merges had a textual conflict (in the original history these were resolved by hand), \nIndep{} had no function reaching both changes, and \nClean{} had interacting functions in which Clash found nothing.
+The interaction filter matters on real code: of \nReachable{} reachable function--merge pairs, \nInteracting{} reach both changes, and in the median merge only \medInterShare\% of the functions either change reaches are reached by both.
+In \nLimit{} merges the 40-function limit was reached.
+
+Behavioural probing ran in \nProbedMerges{} of the \nInteractingMerges{} interacting merges, \nProbedFns{} functions with \nInputs{} inputs, of which \nCallsiteInputs{} came from call sites and \nConditionInputs{} from conditions.
+In the other \nInterNoProbe, no interacting function had parameters Clash can generate (Section~\ref{sec:limits}).
+In \nProbeRunFailed{} probed merges the probes could not run in some version, because those old commits import modules that could not be downloaded in our offline environment; a CI runner would fetch them.
+A merge took a median of \medSec\,s, 90\% took at most \pninetySec\,s, and the slowest \maxSec\,s, including running each project's tests on all versions.
+
+\subsection{RQ4: What real code revealed}
+
+The replay was first run with an early build of this version that still used Clash v0.2's probe harness and build check (functions only, no method probing).
+It probed \oldProbedFns{} functions in \oldProbedMerges{} merges and skipped \oldSkippedFns, and it hid three defects that no constructed scenario had exposed:
+\begin{enumerate}\setlength\itemsep{0pt}
+\item The probe harness used Go's \texttt{any}, which does not compile in modules declaring a Go version before 1.18; in such a module no behavioural check ran, and only a note in the JSON output said so.
+\item Methods were not probed at all, which is most Go code.
+\item A build failure in one package (in go-chi/chi, a test file's dependency) disabled the Go build check for the whole repository.
+\end{enumerate}
+Fixing these (Sections~\ref{sec:observe} and \ref{sec:impl}), together with the other changes in this paper, raised the probed functions \probeGain-fold, to \nProbedFns.
+It then exposed two more problems.
+Generated probe files with thousands of closures compiled for minutes, and resuming after a crashed call re-ran every finished call; on one gorilla/websocket merge the second fix cut a probe run from 85.7\,s to 3.4\,s.
+And an intermediate build reported \midReview{} review finding: on spf13/pflag merge \texttt{9e4c210}, \texttt{NewFlagSet} returned a \texttt{*FlagSet} whose printed value differed in all four versions, because one branch added fields and the other removed one.
+Behaviour was unchanged; shape was not.
+Restricting observations to fields all versions declare removed it, and scenario \textsf{ok-shape} now guards against it.
+
+\section{Threats to validity}
+
+\paragraph{Construct.} ClashBench was written by the tool's author to exercise specific mechanisms, so the ablation shows that each mechanism works on the case it targets, not how much it contributes on real conflicts. Scenarios and method evolved together: when condition seeding learned to resolve named constants, the original Nordic scenarios, which compared the zone with a constant, became reachable through conditions, and we rewrote them to use a prefix test, the form in which we expect call-site seeding to matter. Labels are checked by oracles on real merges, but the oracles were also written by us.
+
+\paragraph{External.} The replay covers \nRepos{} Go libraries, chosen as popular repositories with merge histories; projects with heavy dependencies, other languages, or services with external state may behave differently. TypeScript is covered only by ClashBench and the demos, and condition seeding is implemented for Go only.
+
+\paragraph{Internal.} The replay has no ground truth: zero findings means zero false alarms on these merges, and says nothing about missed conflicts. Merges whose packages were already broken on a branch in our offline environment (\nBrokenSomewhere{} of \nAnalysed{} had at least one) were checked only partly. Timings come from one two-core machine running two merges at a time.
+
+\section{Limitations and future work}\label{sec:limits}
+
+Clash only probes functions whose parameters it can generate from the package's own declarations: parameters of pointer, interface, function or channel types, or of types from other packages, are not generated, and receivers come from zero values, constructors and literals, not from longer method sequences as in Randoop~\cite{pacheco07}.
+Condition seeding does not reason about arithmetic between conditions; \textsf{conjunction-vat} is found through a nominal value, not by solving for the trigger, and a constraint solver could do better.
+A labelled dataset of real behavioural merge conflicts in Go and TypeScript, comparable to those built for Java~\cite{dasilva24,jesus23}, is the most important missing piece for measuring recall.
+
+\section{Conclusion}
+
+Pairs of pull requests that are each correct can be wrong together, and checking every pair before merging is affordable: a median of \medSec\,s per pair on real history, with no false alarms.
+Whether a behavioural check finds a conflict depends on its inputs, and the best inputs are already in the project, in its calls and its conditions; on ClashBench they lift detection from \randRecall\% to 100\%, where more random inputs do not help at all.
+Replaying real history was as valuable as the benchmark: it found the defects that mattered for real code.
+
+\paragraph{Availability.}
+Clash, ClashBench, the replay mode, raw results and analysis scripts: \url{https://github.com/20041540MichaelKelly/Clash} (MIT licence).
+
+\paragraph{Use of AI tools.}
+The implementation, experiments and text of this paper were developed with the help of an AI assistant (Claude, by Anthropic); all results were produced by running the published code, and every reference was checked against its source.
+
+\footnotesize
+\begin{thebibliography}{99}\setlength\itemsep{0pt}
+\bibitem{accioly18} P.~Accioly, P.~Borba, L.~Silva, G.~Cavalcanti. Analyzing conflict predictors in open-source Java projects. In \emph{MSR}, pp.~576--586, 2018.
+\bibitem{brun11} Y.~Brun, R.~Holmes, M.~D.~Ernst, D.~Notkin. Proactive detection of collaboration conflicts. In \emph{ESEC/FSE}, pp.~168--178, 2011.
+\bibitem{brun13} Y.~Brun, R.~Holmes, M.~D.~Ernst, D.~Notkin. Early detection of collaboration conflicts and risks. \emph{IEEE TSE} 39(10):1358--1375, 2013.
+\bibitem{dasilva24} L.~Da~Silva, P.~Borba, T.~Maciel, W.~Mahmood, T.~Berger, J.~Moisakis, A.~Gomes, V.~Leite. Detecting semantic conflicts with unit tests. \emph{J.\ Systems and Software} 214:112070, 2024.
+\bibitem{danglot19} B.~Danglot, O.~L.~Vera-P\'erez, B.~Baudry, M.~Monperrus. Automatic test improvement with DSpot: a study with ten mature open-source projects. \emph{Empirical Software Engineering} 24(4):2603--2635, 2019.
+\bibitem{ghiotto20} G.~Ghiotto, L.~Murta, M.~Barros, A.~van~der~Hoek. On the nature of merge conflicts: a study of 2,731 open source Java projects hosted by GitHub. \emph{IEEE TSE} 46(8), 2020.
+\bibitem{hpr89} S.~Horwitz, J.~Prins, T.~Reps. Integrating noninterfering versions of programs. \emph{ACM TOPLAS} 11(3):345--387, 1989.
+\bibitem{jesus23} G.~Santos de Jesus, P.~Borba, R.~Bonif\'acio, M.~Barbosa de Oliveira. Detecting semantic conflicts using static analysis. arXiv:2310.04269, 2023.
+\bibitem{korel90} B.~Korel. Automated software test data generation. \emph{IEEE TSE} 16(8):870--879, 1990.
+\bibitem{larsen23} S.~Lars\'en, J.-R.~Falleri, B.~Baudry, M.~Monperrus. Spork: structured merge for Java with formatting preservation. \emph{IEEE TSE} 49(1):64--83, 2023.
+\bibitem{lira25} V.~Lira, P.~Borba, R.~Bonif\'acio, G.~Santos, M.~Barbosa. RefFilter: improving semantic conflict detection via refactoring-aware static analysis. arXiv:2510.01960, 2025.
+\bibitem{maddila22} C.~Maddila, N.~Nagappan, C.~Bird, G.~Gousios, A.~van~Deursen. ConE: a concurrent edit detection tool for large-scale software development. \emph{ACM TOSEM} 31(2), Article~22, 2022.
+\bibitem{mckeeman98} W.~M.~McKeeman. Differential testing for software. \emph{Digital Technical Journal} 10(1), 1998.
+\bibitem{myers79} G.~J.~Myers. \emph{The Art of Software Testing}. Wiley, 1979.
+\bibitem{pacheco07} C.~Pacheco, S.~K.~Lahiri, M.~D.~Ernst, T.~Ball. Feedback-directed random test generation. In \emph{ICSE}, pp.~75--84, 2007.
+\bibitem{shen23} B.~Shen, M.~A.~Gulzar, F.~He, N.~Meng. A characterization study of merge conflicts in Java projects. \emph{ACM TOSEM} 32(2), Article~40, 2023.
+\bibitem{sousa18} M.~Sousa, I.~Dillig, S.~K.~Lahiri. Verified three-way program merge. \emph{Proc.\ ACM Program.\ Lang.} 2(OOPSLA), Article~165, 2018.
+\bibitem{wang21} Y.~Wang, R.~Wu, C.~Wang, M.~Wen, Y.~Liu, S.-C.~Cheung, H.~Yu, C.~Xu, Z.~Zhu. Will dependency conflicts affect my program's semantics? \emph{IEEE TSE}, 2021. doi:10.1109/TSE.2021.3057767.
+\bibitem{xu26} G.~Xu, A.~Subramanian, N.~Karthik. AI agent pull requests on GitHub: frequency, structure, and merge conflict rates. arXiv:2607.04697, 2026.
+\end{thebibliography}
+
+\normalsize
+\onecolumn
+\appendix
+\section*{Appendix: ablation per scenario}
+Each cell gives how many of the \nSeeds{} seeds judged the scenario correctly (\ok{} all, \no{} none). Y: broken merge; N: fine merge.
+
+\begin{center}\footnotesize\setlength\tabcolsep{4pt}
+\begin{tabular}{@{}llccccccccccc@{}}
+\toprule
+Scenario & Broken & Full & $-$call & $-$cond & $-$lit & random & $-$meth & merge-g. & $-$ren & $-$comp & $-$shape & no-filt. \\
+\midrule
+\rows{generated/tab_matrix.tex}
+\bottomrule
+\end{tabular}
+\end{center}
+\end{document}

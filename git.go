@@ -3,6 +3,8 @@ package clash
 import (
 	"bytes"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path"
@@ -225,6 +227,10 @@ type Workspace struct {
 	mu    sync.Mutex
 	dirs  memo[checkout]
 	locks map[string]*sync.Mutex
+
+	// GoModule, when set, is written as the module path of checkouts that
+	// predate Go modules (used when replaying old history).
+	GoModule string
 }
 
 type checkout struct {
@@ -244,9 +250,67 @@ func NewWorkspace(g Git) (*Workspace, error) {
 func (w *Workspace) Dir(commit string) (string, error) {
 	c := w.dirs.get(commit, func() checkout {
 		d := filepath.Join(w.Root, commit[:12])
-		return checkout{d, w.Git.Checkout(commit, d)}
+		err := w.Git.Checkout(commit, d)
+		if err == nil && w.GoModule != "" {
+			err = synthesizeGoMod(d, w.GoModule)
+		}
+		return checkout{d, err}
 	})
 	return c.dir, c.err
+}
+
+// inferModulePath finds the import path a GOPATH-era project used for
+// itself: an import "x/y/sub" where sub is a directory of the project means
+// the project lived at "x/y".
+func inferModulePath(dir string) string {
+	votes := map[string]int{}
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") {
+			if err == nil && d.IsDir() && p != dir && (strings.HasPrefix(d.Name(), ".") || d.Name() == "vendor") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), p, nil, parser.ImportsOnly)
+		if err != nil {
+			return nil
+		}
+		for _, im := range f.Imports {
+			ip := strings.Trim(im.Path.Value, `"`)
+			parts := strings.Split(ip, "/")
+			for i := len(parts) - 1; i >= 3; i-- {
+				sub := strings.Join(parts[i:], "/")
+				if st, err := os.Stat(filepath.Join(dir, sub)); err == nil && st.IsDir() {
+					votes[strings.Join(parts[:i], "/")]++
+					break
+				}
+			}
+		}
+		return nil
+	})
+	best, n := "", 0
+	for m, c := range votes {
+		if c > n || (c == n && m < best) {
+			best, n = m, c
+		}
+	}
+	return best
+}
+
+// synthesizeGoMod gives a pre-modules Go project (GOPATH era) a go.mod, so
+// historical commits can be built. The go directive is old enough to keep
+// the language semantics those commits were written for.
+func synthesizeGoMod(dir, module string) error {
+	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+		return nil
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, "*.go")); len(m) == 0 {
+		return nil
+	}
+	if m := inferModulePath(dir); m != "" {
+		module = m // the import path the code itself used at the time
+	}
+	return os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module "+module+"\n\ngo 1.16\n"), 0o644)
 }
 
 // Lock serialises work that writes into a checkout (probe files, helper

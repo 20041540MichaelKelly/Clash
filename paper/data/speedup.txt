@@ -1,0 +1,5 @@
+fullstack demo, 10 branches, 45 pairs, 2 CPU cores, clash -all -j N
+j=1 17.4s
+j=2 10.9s
+j=4 10.4s
+statuses identical across j

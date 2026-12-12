@@ -165,7 +165,7 @@ func Price(l Line, rush bool) (Cents, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := BuildProbe(c, "..Price", []string{dir}, 50)
+	p := BuildProbe(c, "..Price", ProbeConfig{Inputs: 50, Dirs: []string{dir}, Literals: true, CallSites: true})
 	if p == nil {
 		t.Fatal("Price should be probeable")
 	}
@@ -191,11 +191,57 @@ func Price(l Line, rush bool) (Cents, error) {
 
 func TestUnprobeableFunctionsAreSkipped(t *testing.T) {
 	c, _ := ParseModule(writeModule(t, map[string]string{
-		"a.go": "package m\n\nfunc Ptr() *int { return nil }\nfunc NoResult(x int) {}\nfunc Ch(c chan int) int { return 0 }\nfunc Gen[T any](x T) T { return x }\n",
+		"a.go": "package m\n\nfunc Fn() func() { return nil }\nfunc NoResult(x int) {}\nfunc Ch(c chan int) int { return 0 }\nfunc Gen[T any](x T) T { return x }\n",
 	}))
-	for _, k := range []string{"..Ptr", "..NoResult", "..Ch", "..Gen"} {
-		if BuildProbe(c, k, nil, 10) != nil {
+	for _, k := range []string{"..Fn", "..NoResult", "..Ch", "..Gen"} {
+		if BuildProbe(c, k, ProbeConfig{Inputs: 10, Literals: true}) != nil {
 			t.Errorf("%s should be skipped", k)
+		}
+	}
+}
+
+func TestMethodProbesBuildReceiversAndRecordState(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"go.mod": "module example.com/m\n\ngo 1.12\n", // the harness must not need newer Go
+		"a.go": `package m
+
+type Counter struct {
+	n    int
+	hits map[string]int
+}
+
+func NewCounter(start int) *Counter { return &Counter{n: start, hits: map[string]int{}} }
+
+func (c *Counter) Add(k string) { c.n++; c.hits[k]++ }
+func (c Counter) Total() int    { return c.n }
+func Box(x int) *int            { return &x }
+`,
+	})
+	c, err := ParseModule(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := BuildProbe(c, "..Counter.Add", ProbeConfig{Inputs: 12, Literals: true})
+	if add == nil || add.RecvType != "Counter" || len(add.Deps) != 1 || add.Deps[0] != "..NewCounter" {
+		t.Fatalf("Add should be probed with NewCounter receivers: %+v", add)
+	}
+	add.State = []string{"n", "hits"}
+	box := BuildProbe(c, "..Box", ProbeConfig{Inputs: 5, Literals: true})
+	res, err := RunProbes(dir, []*ProbeSpec{add, box})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawState, sawPanic := false, false
+	for _, out := range res["Counter.Add"] {
+		sawState = sawState || (strings.HasPrefix(out, "state n: ") && strings.Contains(out, "hits: map["))
+		sawPanic = sawPanic || strings.Contains(out, "nil map") // the zero Counter has no map
+	}
+	if !sawState || !sawPanic {
+		t.Fatalf("want recorded state and a recovered nil-map panic, got %v", res["Counter.Add"])
+	}
+	for _, out := range res["Box"] {
+		if !strings.HasPrefix(out, "&") || strings.Contains(out, "0x") {
+			t.Fatalf("pointer results print by value, not address: %q", out)
 		}
 	}
 }
@@ -341,5 +387,38 @@ func TestParallelMatchesSequential(t *testing.T) {
 	seq, par := summarise(1), summarise(4)
 	if strings.Join(seq, "\n") != strings.Join(par, "\n") {
 		t.Fatalf("parallel differs from sequential:\nseq:\n%s\npar:\n%s", strings.Join(seq, "\n"), strings.Join(par, "\n"))
+	}
+}
+
+func TestProbeRunsSurviveExitHangAndCompileErrors(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"a.go": `package m
+
+import "os"
+
+func Exit(x int) int { if x == 3 { os.Exit(2) }; return x * 10 }
+func Hang(x int) int { if x == 2 { select {} }; return x }
+`,
+	})
+	mk := func(name string, calls ...string) *ProbeSpec {
+		return &ProbeSpec{Key: ".." + name, Pkg: ".", PkgName: "m", Name: name, nres: 1, Lang: "go", Calls: calls}
+	}
+	exit := mk("Exit", "Exit(1)", "Exit(3)", "Exit(4)")
+	hang := mk("Hang", "Hang(1)", "Hang(2)", "Hang(5)")
+	bad := &ProbeSpec{Key: "..Bad", Pkg: ".", PkgName: "m", Name: "Bad", nres: 1, Lang: "go", Calls: []string{`Exit("not an int")`}}
+	res, err := RunProbes(dir, []*ProbeSpec{exit, bad, hang})
+	if err == nil || !strings.Contains(err.Error(), "Bad") {
+		t.Fatalf("the probe that does not compile should be reported, got %v", err)
+	}
+	want := map[string][]string{
+		"Exit": {"10", "crash: ", "40"},
+		"Hang": {"1", "timeout", "5"},
+	}
+	for fn, outs := range want {
+		for i, w := range outs {
+			if got := res[fn][i]; !strings.HasPrefix(got, w) {
+				t.Errorf("%s call %d = %q, want prefix %q", fn, i, got, w)
+			}
+		}
 	}
 }

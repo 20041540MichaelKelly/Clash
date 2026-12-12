@@ -1,0 +1,20 @@
+\textsf{dup-func} & behaviour & duplicate: both branches add the member discount, in different places \\
+\textsf{dup-method} & behaviour & duplicate inside a method that returns nothing: only the receiver's state shows it \\
+\textsf{build-rename} & build & build: one branch renames a function the other starts calling \\
+\textsf{test-threshold} & tests & test: one branch moves a threshold, the other adds a test at the old one \\
+\textsf{lost-refactor} & behaviour & lost update: one branch fixes a helper, the other inlines the old helper \\
+\textsf{callsite-harvest} & behaviour & call-site seeding: a test calls Cost with the triggering zone and weight \\
+\textsf{callsite-amplify} & behaviour & call-site seeding: a test calls Cost at the threshold; one more kilogram triggers \\
+\textsf{callsite-recombine} & behaviour & call-site seeding: the zone and the weight come from different calls \\
+\textsf{conjunction-vat} & behaviour & condition seeding: the relief is applied twice only for ``NO'', at least 27500 cents, and not business \\
+\textsf{literal-map} & behaviour & literal seeding: the triggering country is only a map key in the package, never compared \\
+\textsf{ts-dup} & behaviour & duplicate in TypeScript \\
+\textsf{sql-column} & database & database: both branches add the same column in new migrations \\
+\textsf{ok-rename} & fine & a pure rename on one branch, a behaviour change on the other \\
+\textsf{ok-additive} & fine & independent effects that add up: a coupon and a service charge \\
+\textsf{ok-precedence} & fine & a special case on one branch, a new general rate on the other \\
+\textsf{ok-shape} & fine & one branch adds struct fields, the other removes one (found replaying spf13/pflag) \\
+\textsf{ok-same-change} & fine & both branches make the identical fix (a cherry-pick) \\
+\textsf{ok-independent} & fine & changes in unrelated packages \\
+\textsf{ok-method-shape} & fine & one branch adds a counter field to a receiver, the other changes the total \\
+\textsf{ok-nondeterministic} & fine & both branches change a function whose output depends on the clock \\
