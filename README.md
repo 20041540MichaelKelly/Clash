@@ -146,7 +146,12 @@ plain `migrations/*.sql` / `*.up.sql`) that **both** branches add to:
 - apply the same three-way rule to every table, column, index and foreign key
 - for Prisma: the merged `schema.prisma` must be valid (no duplicated fields),
   match the migrated database, and not be queried (`prisma.member.findMany({
-  where: { name … } })`) on fields that another branch removed
+  where: { name … } })`) on fields that another branch removed. A multi-file
+  schema (a folder of `.prisma` files, one holding the `datasource`) is read
+  as one
+- if main's or a branch's migrations don't replay in SQLite (MySQL-only
+  syntax, for example), the pair is marked ⚠ review ("database not checked"),
+  never ✓ safe
 
 ## Keeping the noise down
 

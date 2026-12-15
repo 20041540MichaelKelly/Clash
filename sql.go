@@ -86,7 +86,6 @@ func ApplyMigrations(workDir string, migs []Migration) (SchemaState, error) {
 }
 
 var dbTitles = map[string]string{
-	"note":                 "database checks skipped: a branch's migrations fail on their own",
 	"migration-fails":      "a migration fails after merging",
 	"deploy-order":         "works on a fresh database, fails in one deploy order",
 	"order-dependent":      "the final schema depends on which branch deploys first",
@@ -101,13 +100,38 @@ var dbTitles = map[string]string{
 // dbFinding builds a database finding; severe ones break the merge.
 func dbFinding(kind string, severe bool, where, detail string) Finding {
 	sev := Review
-	switch {
-	case kind == "note":
-		sev = Info
-	case severe:
+	if severe {
 		sev = Break
 	}
 	return Finding{Layer: LayerDatabase, Severity: sev, Kind: kind, Where: where, Title: dbTitles[kind], Detail: detail}
+}
+
+type replayed struct {
+	who string
+	st  SchemaState
+}
+
+// firstFailed returns the first replay that failed, or nil.
+func firstFailed(rs ...replayed) *replayed {
+	for i := range rs {
+		if rs[i].st.Failed() {
+			return &rs[i]
+		}
+	}
+	return nil
+}
+
+// uncheckedFinding asks for review: a replay that cannot run proves nothing about the merge.
+func uncheckedFinding(set, who string, st SchemaState) Finding {
+	f := dbFinding("unchecked", false, set, fmt.Sprintf(
+		"migrations on %s fail in the SQLite replay before the merge is tested, so the database layer was not checked\nfirst failure: %s\nerror: %s\nat: %s",
+		who, st.FailedAt, sqlError(st.Error), st.Statement))
+	if who == "main" {
+		f.Title = "database not checked: migrations do not replay in SQLite (other SQL dialect?)"
+	} else {
+		f.Title = "database not checked: " + who + "'s migrations fail on their own"
+	}
+	return f
 }
 
 func migIDs(ms []Migration) map[string]string {
@@ -176,8 +200,8 @@ func (a *Analyzer) analyzeSchema(p *pair) []Finding {
 		}
 		apply := func(ms []Migration) SchemaState { return a.replay(mergeDir, ms) }
 		sB, sL, sR, sM := apply(B), apply(L), apply(R), apply(M)
-		if sL.Failed() || sR.Failed() || sB.Failed() {
-			out = append(out, dbFinding("note", false, set, "a branch's migrations fail on their own; database checks skipped"))
+		if f := firstFailed(replayed{"main", sB}, replayed{short(left), sL}, replayed{short(right), sR}); f != nil {
+			out = append(out, uncheckedFinding(set, f.who, f.st))
 			continue
 		}
 		side := func(id string) string {
@@ -379,7 +403,70 @@ func readPrisma(dir string) (string, map[string]*prismaModel) {
 			return p, ParsePrismaSchema(string(b))
 		}
 	}
+	return readPrismaFolder(dir)
+}
+
+var prismaDatasource = regexp.MustCompile(`(?m)^\s*datasource\s+\w+\s*\{`)
+
+// readPrismaFolder finds a multi-file schema: the first folder (in sort order) holding a datasource.
+func readPrismaFolder(dir string) (string, map[string]*prismaModel) {
+	var files []string
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != dir && (tsSkipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".prisma") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	sort.Strings(files)
+	for _, f := range files {
+		root := filepath.Dir(f)
+		if root == dir {
+			continue // a root-level schema is a single file, read by readPrisma
+		}
+		if b, err := os.ReadFile(f); err == nil && prismaDatasource.Match(b) {
+			rel, _ := filepath.Rel(dir, root)
+			path := filepath.ToSlash(rel) + prismaFolderSuffix
+			return path, readPrismaAt(dir, path)
+		}
+	}
 	return "", nil
+}
+
+const prismaFolderSuffix = "/*.prisma"
+
+// readPrismaAt reads the schema at a path readPrisma returned, so every tree of a pair uses the same schema.
+func readPrismaAt(dir, path string) map[string]*prismaModel {
+	folder, ok := strings.CutSuffix(path, prismaFolderSuffix)
+	if !ok {
+		b, err := os.ReadFile(filepath.Join(dir, path))
+		if err != nil {
+			return nil
+		}
+		return ParsePrismaSchema(string(b))
+	}
+	var src strings.Builder
+	_ = filepath.WalkDir(filepath.Join(dir, folder), func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".prisma") {
+			if b, err := os.ReadFile(p); err == nil {
+				src.Write(b)
+				src.WriteString("\n")
+			}
+		}
+		return nil
+	})
+	if src.Len() == 0 {
+		return nil
+	}
+	return ParsePrismaSchema(src.String())
 }
 
 func lowerFirst(s string) string {
@@ -452,9 +539,7 @@ func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *A
 	if path == "" {
 		return nil
 	}
-	_, bModels := readPrisma(baseDir)
-	_, lModels := readPrisma(leftDir)
-	_, rModels := readPrisma(rightDir)
+	bModels, lModels, rModels := readPrismaAt(baseDir, path), readPrismaAt(leftDir, path), readPrismaAt(rightDir, path)
 	var out []Finding
 
 	// 1. The merged schema.prisma must still be valid.

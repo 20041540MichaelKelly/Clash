@@ -286,3 +286,40 @@ func TestSchemaJudge(t *testing.T) {
 		t.Errorf("divergent change should be review-level: %+v", f)
 	}
 }
+
+func TestMultiFilePrismaSchema(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"backend/prisma/schema/schema.prisma": "datasource db {\n  provider = \"mysql\"\n}\n",
+		"backend/prisma/schema/brand.prisma":  "model brand {\n  id   Int @id\n  slug String?\n  slug String?\n}\n",
+		"backend/prisma/schema/user.prisma":   "model user {\n  id Int @id\n  @@map(\"users\")\n}\n",
+		"other/stray.prisma":                  "model stray {\n  id Int @id\n}\n",
+		"main.prisma":                         "datasource db {\n  provider = \"mysql\"\n}\nmodel rootonly {\n  id Int @id\n}\n",
+	})
+	path, m := readPrisma(dir)
+	if path != "backend/prisma/schema/*.prisma" {
+		t.Errorf("path = %q", path)
+	}
+	if m["user"] == nil || m["user"].table != "users" || m["stray"] != nil || m["rootonly"] != nil {
+		t.Fatalf("models = %v", m)
+	}
+	if b := m["brand"]; b == nil || len(b.dupes) != 1 {
+		t.Errorf("brand = %+v", b)
+	}
+	if again := readPrismaAt(dir, path); again["user"] == nil || again["rootonly"] != nil {
+		t.Errorf("readPrismaAt = %v", again)
+	}
+}
+
+func TestUnreplayableMigrationsNeedReview(t *testing.T) {
+	mig := func(id string) string { return "prisma/migrations/" + id + "/migration.sql" }
+	base := map[string]string{mig("0_init"): "CREATE TABLE `t` (`a` ENUM('X') NOT NULL) ENGINE=InnoDB;"}
+	r := scenario(t, fastOptions(), base,
+		map[string]string{mig("1_left"): "ALTER TABLE `t` ADD COLUMN `b` INT;"},
+		map[string]string{mig("2_right"): "ALTER TABLE `t` ADD COLUMN `b` INT;"})
+	if r.Status != StatusDivergent {
+		t.Fatalf("status = %s, findings %+v", r.Status, r.Findings)
+	}
+	if f := r.Of(LayerDatabase); len(f) != 1 || f[0].Kind != "unchecked" || f[0].Severity != Review {
+		t.Errorf("findings = %+v", f)
+	}
+}
