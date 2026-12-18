@@ -94,15 +94,29 @@ func (a *Analyzer) AnalyzePair(left, right string) (*PairReport, error) {
 
 // checkBuild reports compile and load errors that exist only in the merge:
 // for each failing unit, every branch that has it must build it cleanly.
+// Type-checked files are judged by their errors instead, since large
+// projects rarely type-check cleanly on any branch.
 func (p *pair) checkBuild() bool {
 	a := p.a
 	mb, lb, rb := a.build(p.merge.commit, p.merge.dir), a.build(p.left.commit, p.left.dir), a.build(p.right.commit, p.right.dir)
+	var bb map[string]string
 	found := false
 	var broken []string
 	for _, f := range sortedKeys(mb) {
 		inL, inR := unitExists(p.left.dir, f), unitExists(p.right.dir, f)
+		if file, ok := strings.CutPrefix(f, "tsc:"); ok && (inL || inR) {
+			if bb == nil {
+				bb = a.build(p.base.commit, p.base.dir)
+			}
+			if added := newErrors(bb[f], lb[f], rb[f], mb[f]); len(added) > 0 {
+				p.report.add(Finding{Layer: LayerBuild, Severity: Break, Kind: "build", Where: file,
+					Title: "doesn't type-check after merging", Detail: firstLines(strings.Join(added, "\n"), 8)})
+				found = true
+			}
+			continue
+		}
 		if (inL && lb[f] != "") || (inR && rb[f] != "") || (!inL && !inR) {
-			broken = append(broken, strings.TrimPrefix(f, "go:"))
+			broken = append(broken, strings.TrimPrefix(strings.TrimPrefix(f, "go:"), "tsc:"))
 			continue
 		}
 		where, title := f, "doesn't load after merging"
@@ -121,9 +135,10 @@ func (p *pair) checkBuild() bool {
 	return found
 }
 
-// unitExists reports whether a build unit (a file, or "go:<dir>" for a Go
-// package) exists in a checkout.
+// unitExists reports whether a build unit (a file, "tsc:<file>", or
+// "go:<dir>" for a Go package) exists in a checkout.
 func unitExists(dir, unit string) bool {
+	unit = strings.TrimPrefix(unit, "tsc:")
 	if d, ok := strings.CutPrefix(unit, "go:"); ok {
 		m, _ := filepath.Glob(filepath.Join(dir, d, "*.go"))
 		return len(m) > 0
