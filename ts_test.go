@@ -286,3 +286,78 @@ func TestSchemaJudge(t *testing.T) {
 		t.Errorf("divergent change should be review-level: %+v", f)
 	}
 }
+
+func TestMySQLMigrationsReplay(t *testing.T) {
+	dir := writeModule(t, map[string]string{
+		"db/prisma/migrations/migration_lock.toml": `provider = "mysql"`,
+		"db/prisma/migrations/1_init/migration.sql": "CREATE TABLE `pet` (\n" +
+			"  `id` INTEGER NOT NULL AUTO_INCREMENT,\n  `kind` ENUM('CAT', 'DOG') NOT NULL,\n" +
+			"  `ownerId` INTEGER NULL,\n  `seen` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),\n" +
+			"  `bio` TEXT NOT NULL,\n  UNIQUE INDEX `pet_kind_key`(`kind`),\n  INDEX `pet_ownerId_idx`(`ownerId`),\n" +
+			"  FULLTEXT INDEX `pet_bio_idx`(`bio`),\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n" +
+			"CREATE TABLE `owner` (`id` INTEGER NOT NULL AUTO_INCREMENT, PRIMARY KEY (`id`)) ENGINE=InnoDB;\n" +
+			"ALTER TABLE `pet` ADD CONSTRAINT `pet_ownerId_fkey` FOREIGN KEY (`ownerId`) REFERENCES `owner`(`id`) ON DELETE SET NULL;\n" +
+			"INSERT INTO `pet` (`kind`, `bio`, `seen`) VALUES ('CAT', 'x', NOW(3)) ON DUPLICATE KEY UPDATE `bio` = 'y';",
+		"db/prisma/migrations/2_change/migration.sql": "ALTER TABLE `pet` DROP FOREIGN KEY `pet_ownerId_fkey`;\n" +
+			"DROP INDEX `pet_ownerId_idx` ON `pet`;\n" +
+			"ALTER TABLE `pet` MODIFY `kind` ENUM('CAT', 'DOG', 'FOX') NULL,\n  ADD COLUMN `name` VARCHAR(191) NULL AFTER `kind`;\n" +
+			"SET @q = IF(@missing = 0, 'CREATE INDEX `pet_name_idx` ON `pet`(`name`)', 'SELECT 1');\n" +
+			"PREPARE s FROM @q; EXECUTE s; DEALLOCATE PREPARE s;\n" +
+			"ALTER TABLE `pet` CONVERT TO CHARACTER SET utf8mb4;",
+	})
+	migs := FindMigrations(dir)["db/prisma/migrations"]
+	if len(migs) != 2 || migs[0].Dialect != "mysql" {
+		t.Fatalf("migrations = %+v", migs)
+	}
+	st, err := ApplyMigrations(dir, migs)
+	if err != nil || st.Failed() {
+		t.Fatalf("apply: %v %+v", err, st)
+	}
+	want := map[string]string{
+		"column pet.kind":         "ENUM('CAT', 'DOG', 'FOX') NULL",
+		"column pet.seen":         "DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP",
+		"column pet.name":         "VARCHAR(191) NULL",
+		"index pet_kind_key":      "pet(kind) UNIQUE",
+		"index pet_name_idx":      "pet(name)",
+		"index pet_ownerId_idx":   "",
+		"foreign key pet.ownerId": "",
+		"column pet.id":           "INTEGER NOT NULL PK",
+		"index pet_bio_idx":       "",
+	}
+	for k, v := range want {
+		if st.Objects[k] != v {
+			t.Errorf("%s = %q, want %q", k, st.Objects[k], v)
+		}
+	}
+	if notes := strings.Join(st.Notes, "\n"); !strings.Contains(notes, "fulltext index") || !strings.Contains(notes, "table options") || !strings.Contains(notes, "dynamic SQL") {
+		t.Errorf("notes = %v", st.Notes)
+	}
+	dup := Migration{ID: "3_dup", Dialect: "mysql", SQL: "ALTER TABLE `pet` ADD COLUMN `name` VARCHAR(10) NULL;"}
+	bad, _ := ApplyMigrations(dir, append(migs, dup))
+	if bad.FailedAt != "3_dup" || !strings.Contains(bad.Error, "duplicate column") {
+		t.Errorf("duplicate MySQL column not reported: %+v", bad)
+	}
+}
+
+func TestPrismaSchemaFolder(t *testing.T) {
+	schema := func(root string) map[string]string {
+		return map[string]string{
+			"package.json":                          "{}",
+			root + "/base.prisma":                   "datasource db {\n  provider = \"mysql\"\n}\n",
+			root + "/pet.prisma":                    "model Pet {\n  id Int @id\n  name String\n}\n",
+			root + "/sub/owner.prisma":              "model Owner {\n  id Int @id\n  name String\n  name String\n}\n",
+			"node_modules/x/prisma/schema/y.prisma": "model Junk {\n  id Int @id\n}\n",
+		}
+	}
+	configured := schema("api/models")
+	configured["prisma.config.ts"] = "export default defineConfig({\n  schema: path.join(\"api\", \"models\"),\n})\n"
+	for root, files := range map[string]map[string]string{"api/prisma/schema": schema("api/prisma/schema"), "api/models": configured} {
+		path, models := readPrisma(writeModule(t, files))
+		if path != root || len(models) != 2 || models["Pet"].fields["name"] != "name" {
+			t.Fatalf("path=%q models=%v", path, models)
+		}
+		if o := models["Owner"]; o.file != root+"/sub/owner.prisma" || len(o.dupes) != 1 {
+			t.Errorf("owner = %+v", o)
+		}
+	}
+}
