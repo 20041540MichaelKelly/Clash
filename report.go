@@ -28,6 +28,8 @@ func (s Status) Icon() string {
 		return "✖ behaviour"
 	case StatusDivergent:
 		return "⚠ review"
+	case StatusUnchecked:
+		return "? unchecked"
 	case StatusClean:
 		return "✓ clean"
 	case StatusIndep:
@@ -45,6 +47,8 @@ func (s Status) verdict() string {
 		return "⚠ Check"
 	case s == StatusText:
 		return "⊘ Git conflict"
+	case s == StatusUnchecked:
+		return "? Unchecked"
 	case s == StatusClean:
 		return "✓ Safe"
 	}
@@ -94,8 +98,8 @@ func (r *Run) sortedPairs() []*PairReport {
 	return ps
 }
 
-// counts tallies pairs: breaks, review, git conflicts, safe.
-func counts(ps []*PairReport) (breaks, review, git, safe int) {
+// counts tallies pairs: breaks, review, git conflicts, safe, unchecked.
+func counts(ps []*PairReport) (breaks, review, git, safe, unchecked int) {
 	for _, p := range ps {
 		switch {
 		case p.Status.Severe():
@@ -104,6 +108,8 @@ func counts(ps []*PairReport) (breaks, review, git, safe int) {
 			review++
 		case p.Status == StatusText:
 			git++
+		case p.Status == StatusUnchecked:
+			unchecked++
 		default:
 			safe++
 		}
@@ -140,7 +146,7 @@ func (r *Run) WriteText(w io.Writer) {
 		}
 		fmt.Fprintln(w)
 	}
-	fmt.Fprintln(w, "\n✖ merges cleanly but breaks   ⚠ changes interact, confirm   ✓ checked, safe   · never meet   ⊘ ordinary git conflict")
+	fmt.Fprintln(w, "\n✖ merges cleanly but breaks   ⚠ changes interact, confirm   ✓ checked, safe   · never meet   ⊘ ordinary git conflict   ? couldn't check, see notes")
 
 	var gitPairs []string
 	for _, p := range r.sortedPairs() {
@@ -150,6 +156,10 @@ func (r *Run) WriteText(w io.Writer) {
 			continue
 		case StatusClean, StatusIndep:
 			continue
+		case StatusUnchecked:
+			if len(p.Findings) == 0 {
+				continue
+			}
 		}
 		fmt.Fprintf(w, "\n%s\n%s × %s\n  “%s” × “%s”\n", strings.Repeat("─", 72), p.Left, p.Right, p.LeftTitle, p.RightTitle)
 		writeFindingsText(w, p)
@@ -157,11 +167,31 @@ func (r *Run) WriteText(w io.Writer) {
 	if len(gitPairs) > 0 {
 		fmt.Fprintf(w, "\n%s\nOrdinary git conflicts (fix by hand, then Clash checks what's underneath):\n%s\n", strings.Repeat("─", 72), strings.Join(gitPairs, "\n"))
 	}
-	breaks, review, git, safe := counts(r.Pairs)
-	fmt.Fprintf(w, "\n%d break, %d to review, %d git conflicts, %d safe.\n", breaks, review, git, safe)
+	breaks, review, git, safe, unchecked := counts(r.Pairs)
+	summary := fmt.Sprintf("%d break, %d to review, %d git conflicts, %d safe", breaks, review, git, safe)
+	if unchecked > 0 {
+		summary += fmt.Sprintf(", %d unchecked", unchecked)
+	}
+	fmt.Fprintf(w, "\n%s.\n", summary)
+	for _, reason := range uncheckedReasons(r.Pairs) {
+		fmt.Fprintf(w, "  ? couldn't check: %s\n", reason)
+	}
 	if n := autoResolvedPairs(r.Pairs); n > 0 {
 		fmt.Fprintf(w, "%d pairs also clash in lockfiles or package.json; Clash resolved those to check the code. Regenerate the lockfile after merging.\n", n)
 	}
+}
+
+// uncheckedReasons lists each distinct reason a layer could not run, in order.
+func uncheckedReasons(ps []*PairReport) []string {
+	var out []string
+	for _, p := range ps {
+		for _, u := range p.Unchecked {
+			if !contains(out, u) {
+				out = append(out, u)
+			}
+		}
+	}
+	return out
 }
 
 func autoResolvedPairs(ps []*PairReport) int {
@@ -250,7 +280,7 @@ func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 		}
 		return "`" + other(p) + "`"
 	}
-	breaks, review, git, safe := counts(pairs)
+	breaks, review, git, safe, unchecked := counts(pairs)
 	subject := "These branches"
 	if focus != "" {
 		subject = "This PR"
@@ -264,6 +294,8 @@ func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 		fmt.Fprintf(w, "**%s breaks when merged with %s.** Each branch passes on its own; the problem only appears in the combination.\n", subject, plural(breaks, "other open PR", "other open PRs"))
 	case review > 0:
 		fmt.Fprintf(w, "**Nothing breaks, but %s.**\n", plural(review, "merge needs a second look", "merges need a second look"))
+	case unchecked > 0:
+		fmt.Fprintf(w, "**No conflicts found, but %s couldn't be fully checked.**\n", plural(unchecked, "merge", "merges"))
 	default:
 		fmt.Fprintf(w, "**No conflicts with %s.** ✅\n", plural(len(pairs), "other open PR", "other open PRs"))
 	}
@@ -288,9 +320,20 @@ func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 		fmt.Fprintln(w)
 	}
 
+	if reasons := uncheckedReasons(pairs); len(reasons) > 0 {
+		fmt.Fprintln(w, "⚠️ **Clash couldn't check:**")
+		for _, reason := range reasons {
+			fmt.Fprintf(w, "- %s\n", reason)
+		}
+		fmt.Fprintln(w)
+	}
+
 	var foot []string
 	if safe > 0 {
 		foot = append(foot, fmt.Sprintf("%s merge safely", plural(safe, "PR", "PRs")))
+	}
+	if unchecked > 0 {
+		foot = append(foot, fmt.Sprintf("%s not fully checked", plural(unchecked, "PR", "PRs")))
 	}
 	if git > 0 {
 		var names []string
