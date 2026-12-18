@@ -20,7 +20,7 @@ finds every broken merge with no false alarms; replaying 143 real merges from
 | Layer | What it catches | Go | TypeScript / Node / Next.js | SQL / Prisma |
 |---|---|---|---|---|
 | ⊘ git | git can't merge the files (reported for completeness, never fails the check) | ✓ | ✓ | ✓ |
-| ✖ build | each side compiles, the merge doesn't (rename + new caller) | `go build` + test compile | imports every module (missing exports, broken imports) | — |
+| ✖ build | each side compiles, the merge doesn't (rename + new caller) | `go build` + test compile | `tsc --noEmit` per tsconfig when the repo has tsc (`-node-modules`), else imports every module | — |
 | ✖ database | migrations or schema break only when combined | — | — | migrations replayed in SQLite, both deploy orders, schema.prisma drift, code using removed fields |
 | ✖ tests | a test passes on its own branch, fails after merge | `go test -json` | `node --test` (TAP) | — |
 | ✖ behaviour | no test notices, but the merge breaks one side's change | generated probe tests | generated probes run in Node | — |
@@ -204,8 +204,12 @@ jobs:
 
 ## Limits (prototype)
 
-- **TypeScript:** no type-checker. The build layer catches modules that fail to
-  load (missing exports, syntax errors), not type errors. `.tsx`/`.jsx` React
+- **TypeScript:** the build layer runs the project's own `tsc --noEmit` when
+  `node_modules/.bin/tsc` is available (the repo's `node_modules`, or
+  `-node-modules <dir>`, is linked into each checkout) and reports only type
+  errors the merge adds. Without it, it falls back to importing every module,
+  which catches load failures (missing exports, syntax errors), not type
+  errors. `.tsx`/`.jsx` React
   components are parsed for the call graph but not rendered or probed. Logic in
   hooks and utils is. Tests run with `node --test`; Jest/Vitest suites are
   not run yet. Only exported, non-generic functions with typeable parameters
@@ -310,6 +314,7 @@ conditions.go condition seeding (comparisons, constants, map keys, callees)
 replay.go     replaying a repository's past merges
 tsprobe.go    TypeScript input generation; Node probe runner
 node.go       Node helpers: resolver hook, probe runner, load check, TAP, SQLite
+tsc.go        TypeScript type check: projects, diagnostics, errors new in a merge
 sql.go        migrations: discovery, replay, three-way schema check, Prisma
 report.go     grid, terminal details, PR comment / job summary
 action.yml    GitHub Action      .github/workflows/clash.yml  runs it on every PR

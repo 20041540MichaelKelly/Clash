@@ -163,6 +163,29 @@ func TestNodeLoadCheckFindsMissingExports(t *testing.T) {
 	}
 }
 
+func TestTypeErrorsNewOnlyInTheMerge(t *testing.T) {
+	out := "src/a.ts(3,7): error TS2322: Type 'number' is not assignable to type 'string'.\n" +
+		"  Elaborated continuation line.\n" +
+		"src/a.ts(9,1): error TS2304: Cannot find name 'x'.\n" +
+		"error TS5101: Option 'baseUrl' is deprecated.\n"
+	got := parseTSCOutput(out, "app/tsconfig.json")
+	if len(got["src/a.ts"]) != 2 || got["src/a.ts"][1] != "9:1: TS2304: Cannot find name 'x'." || len(got["app/tsconfig.json"]) != 1 {
+		t.Fatalf("parsed = %v", got)
+	}
+	old := "3:7: TS2322: Type 'number' is not assignable to type 'string'."
+	moved := "5:7: TS2322: Type 'number' is not assignable to type 'string'."
+	caller := "12:3: TS2345: Argument of type 'string' is not assignable to parameter of type 'number'."
+	if n := newErrors(old, old, moved, moved); len(n) != 0 {
+		t.Errorf("a pre-existing error that only moved is new: %v", n)
+	}
+	if n := newErrors(old, old, old, moved+"\n"+caller); len(n) != 1 || n[0] != caller {
+		t.Errorf("new errors = %v", n)
+	}
+	if n := newErrors(old, old, old, old+"\n"+moved); len(n) != 1 {
+		t.Errorf("one more copy than either branch has = %v", n)
+	}
+}
+
 func TestTAPMessages(t *testing.T) {
 	out := `TAP version 13
 # Subtest: adds

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ func main() {
 	skip := flag.Int("replay-skip", 0, "with -replay: skip the newest K merges first (to resume or split a long replay)")
 	module := flag.String("module", "", "with -replay: module path written into commits that predate go.mod")
 	seed := flag.Int64("seed", 0, "varies generated inputs (for repeated trials)")
+	nodeModules := flag.String("node-modules", "", "node_modules to link into each checkout (default: the repo's own, if it has one)")
 	verbose := flag.Bool("v", false, "log each build, test and probe run with its duration")
 	flag.Parse()
 
@@ -71,6 +73,10 @@ func main() {
 		fail(err)
 	}
 	defer ws.Close()
+	ws.NodeModules = *nodeModules
+	if nm := filepath.Join(*repo, "node_modules"); ws.NodeModules == "" && isDir(nm) {
+		ws.NodeModules = nm
+	}
 	opt := clash.DefaultOptions()
 	opt.Inputs, opt.RunTests, opt.Workers, opt.Seed = *inputs, !*noTests, *workers, *seed
 	if *verbose {
@@ -199,6 +205,11 @@ func defaultWorkers() int {
 		n = 4
 	}
 	return n
+}
+
+func isDir(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
 }
 
 func contains(xs []string, s string) bool {
