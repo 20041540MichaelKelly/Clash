@@ -422,3 +422,56 @@ func Hang(x int) int { if x == 2 { select {} }; return x }
 		}
 	}
 }
+
+// ---- unchecked layers ----
+
+func TestUncheckedPairIsNotCountedSafe(t *testing.T) {
+	broken := &PairReport{Left: "a", Right: "b", Unchecked: []string{"build: 4 of 4 units already fail on a branch by themselves (x.ts)"}}
+	broken.finish()
+	if broken.Status != StatusUnchecked || broken.Status.Severe() {
+		t.Fatalf("status %s, want unchecked and not severe", broken.Status)
+	}
+	review := &PairReport{Left: "a", Right: "c", Findings: []Finding{{Layer: LayerBehaviour, Severity: Review, Kind: KindStacked}}, Unchecked: broken.Unchecked}
+	review.finish()
+	if review.Status != StatusDivergent {
+		t.Errorf("a real finding should outrank unchecked, got %s", review.Status)
+	}
+	run := &Run{Branches: []string{"a", "b"}, Pairs: []*PairReport{broken}}
+	var sb strings.Builder
+	run.WriteText(&sb)
+	if !strings.Contains(sb.String(), "0 safe, 1 unchecked.") || !strings.Contains(sb.String(), "couldn't check: build: 4 of 4") {
+		t.Errorf("summary missing unchecked count:\n%s", sb.String())
+	}
+}
+
+func TestEveryFileBrokenMakesBuildUnchecked(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end")
+	}
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q", "-b", "main")
+	broken := func(n int) string {
+		return "import { nope } from './missing.ts';\nexport const v = " + string(rune('0'+n)) + ";\n"
+	}
+	writeFiles(t, dir, map[string]string{
+		"package.json": "{\"name\":\"x\",\"type\":\"module\"}\n", "src/a.ts": broken(1), "src/b.ts": broken(1),
+	})
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-q", "-m", "base")
+	gitIn(t, dir, "checkout", "-q", "-b", "l", "main")
+	writeFiles(t, dir, map[string]string{"src/a.ts": broken(2)})
+	gitIn(t, dir, "commit", "-q", "-am", "l")
+	gitIn(t, dir, "checkout", "-q", "-b", "r", "main")
+	writeFiles(t, dir, map[string]string{"src/b.ts": broken(2)})
+	gitIn(t, dir, "commit", "-q", "-am", "r")
+
+	ws, _ := NewWorkspace(Git{Dir: dir})
+	defer ws.Close()
+	r, err := NewAnalyzer(ws, DefaultOptions()).AnalyzePair("l", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status != StatusUnchecked || len(r.Unchecked) != 1 || !strings.HasPrefix(r.Unchecked[0], "build: 2 of 2 units") {
+		t.Fatalf("status %s, unchecked %v, notes %v", r.Status, r.Unchecked, r.Notes)
+	}
+}

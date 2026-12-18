@@ -116,9 +116,53 @@ func (p *pair) checkBuild() bool {
 		found = true
 	}
 	if len(broken) > 0 {
-		p.report.Notes = append(p.report.Notes, "already broken on a branch by itself, so not checked: "+strings.Join(broken, ", "))
+		p.noteBroken(broken)
 	}
 	return found
+}
+
+// noteBroken records units that fail on a branch by themselves; when they are
+// most of the project, the build layer counts as unchecked rather than safe.
+func (p *pair) noteBroken(broken []string) {
+	total := p.buildUnits()
+	list := truncateList(broken, 5)
+	if len(broken)*2 < total && !contains(broken, loadCheckUnit) {
+		p.report.Notes = append(p.report.Notes, "already broken on a branch by itself, so not checked: "+list)
+		return
+	}
+	if total < len(broken) {
+		total = len(broken)
+	}
+	p.report.markUnchecked(fmt.Sprintf("build: %d of %d units already fail on a branch by themselves (%s)", len(broken), total, list))
+}
+
+const loadCheckUnit = "(load check)"
+
+// buildUnits counts what the build layer checks: TS/JS files and Go packages.
+func (p *pair) buildUnits() int {
+	n := 0
+	if HasNode(p.merge.dir) {
+		for _, f := range TSFiles(p.merge.dir) {
+			if !strings.HasSuffix(f, ".tsx") && !strings.HasSuffix(f, ".jsx") {
+				n++
+			}
+		}
+	}
+	pkgs := map[string]bool{}
+	for _, s := range p.merge.code.Symbols {
+		if s.Lang != "ts" {
+			pkgs[s.Pkg] = true
+		}
+	}
+	return n + len(pkgs)
+}
+
+// truncateList joins up to max names and says how many were left out.
+func truncateList(xs []string, max int) string {
+	if len(xs) <= max {
+		return strings.Join(xs, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(xs[:max], ", "), len(xs)-max)
 }
 
 // unitExists reports whether a build unit (a file, or "go:<dir>" for a Go
@@ -170,7 +214,13 @@ func (p *pair) checkTests() bool {
 // ---- database ----
 
 func (p *pair) checkDatabase() bool {
-	p.report.add(p.a.analyzeSchema(p)...)
+	fs := p.a.analyzeSchema(p)
+	for _, f := range fs {
+		if f.Layer == LayerDatabase && f.Kind == "note" {
+			p.report.markUnchecked("database: a branch's migrations fail on their own")
+		}
+	}
+	p.report.add(fs...)
 	return false
 }
 
