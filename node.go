@@ -145,8 +145,23 @@ const skip = [
   [/^CREATE\s+EXTENSION/i, 'extension'],
   [/^(BEGIN|COMMIT|PRAGMA)/i, 'transaction/pragma'],
 ];
+// MySQL migrations arrive pre-translated as ops (see mysql.go).
+function runOps(m) {
+  for (const op of m.ops) {
+    if (op.mode === 'skip') { notes.push(m.id + ': skipped ' + op.note); continue; }
+    if (op.mode === 'note') { notes.push(m.id + ': ' + op.note); continue; }
+    if (op.mode === 'error') { failedAt = m.id; error = op.note; statement = op.stmt.slice(0, 160); return false; }
+    try { db.exec(op.sql); }
+    catch (e) {
+      if (op.mode === 'data') { notes.push(m.id + ': skipped data statement (' + String(e.message || e) + ')'); continue; }
+      failedAt = m.id; error = String(e.message || e); statement = (op.stmt || op.sql).slice(0, 160); return false;
+    }
+  }
+  return true;
+}
 outer:
 for (const m of input.migrations) {
+  if (m.ops) { if (!runOps(m)) break; continue; }
   for (const st of statements(m.sql)) {
     const s = skip.find(([re]) => re.test(st));
     if (s) { notes.push(m.id + ': skipped ' + s[1]); continue; }

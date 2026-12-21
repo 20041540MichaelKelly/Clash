@@ -213,6 +213,15 @@ func (g Git) Checkout(commit, dir string) error {
 	return nil
 }
 
+// ChangedFiles lists the files that differ between two commits.
+func (g Git) ChangedFiles(from, to string) ([]string, error) {
+	out, err := g.run("diff", "--name-only", "--no-renames", from, to)
+	if err != nil || out == "" {
+		return nil, err
+	}
+	return strings.Split(out, "\n"), nil
+}
+
 // Subject returns a commit's first line, for reports.
 func (g Git) Subject(ref string) string {
 	s, _ := g.run("log", "-1", "--format=%s", ref)
@@ -231,6 +240,10 @@ type Workspace struct {
 	// GoModule, when set, is written as the module path of checkouts that
 	// predate Go modules (used when replaying old history).
 	GoModule string
+
+	// NodeModules, when set, is linked into each checkout, so type checks
+	// and imports find the project's npm packages.
+	NodeModules string
 }
 
 type checkout struct {
@@ -253,6 +266,9 @@ func (w *Workspace) Dir(commit string) (string, error) {
 		err := w.Git.Checkout(commit, d)
 		if err == nil && w.GoModule != "" {
 			err = synthesizeGoMod(d, w.GoModule)
+		}
+		if err == nil && w.NodeModules != "" {
+			err = linkNodeModules(w.NodeModules, d)
 		}
 		return checkout{d, err}
 	})
@@ -311,6 +327,32 @@ func synthesizeGoMod(dir, module string) error {
 		module = m // the import path the code itself used at the time
 	}
 	return os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module "+module+"\n\ngo 1.16\n"), 0o644)
+}
+
+// linkNodeModules symlinks a node_modules directory into a checkout, plus
+// any node_modules of packages up to two levels below it (workspaces).
+func linkNodeModules(src, dir string) error {
+	src, err := filepath.Abs(src)
+	if err != nil {
+		return err
+	}
+	root := filepath.Dir(src)
+	for _, pat := range []string{"*/node_modules", "*/*/node_modules"} {
+		m, _ := filepath.Glob(filepath.Join(root, pat))
+		for _, nm := range m {
+			rel, _ := filepath.Rel(root, nm)
+			if strings.Contains(filepath.Dir(rel), "node_modules") || !fileExists(dir, filepath.Dir(rel)) || fileExists(dir, rel) {
+				continue
+			}
+			if err := os.Symlink(nm, filepath.Join(dir, rel)); err != nil {
+				return err
+			}
+		}
+	}
+	if fileExists(dir, "node_modules") {
+		return nil
+	}
+	return os.Symlink(src, filepath.Join(dir, "node_modules"))
 }
 
 // Lock serialises work that writes into a checkout (probe files, helper

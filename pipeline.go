@@ -3,7 +3,9 @@ package clash
 import (
 	"fmt"
 	"go/ast"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -94,15 +96,33 @@ func (a *Analyzer) AnalyzePair(left, right string) (*PairReport, error) {
 
 // checkBuild reports compile and load errors that exist only in the merge:
 // for each failing unit, every branch that has it must build it cleanly.
+// Type-checked files are judged by their errors instead, since large
+// projects rarely type-check cleanly on any branch.
 func (p *pair) checkBuild() bool {
 	a := p.a
 	mb, lb, rb := a.build(p.merge.commit, p.merge.dir), a.build(p.left.commit, p.left.dir), a.build(p.right.commit, p.right.dir)
+	skipTS := p.noteWholeCheckFailure(mb, lb, rb)
+	var bb map[string]string
 	found := false
 	var broken []string
 	for _, f := range sortedKeys(mb) {
+		if wholeCheck(f) || (skipTS && !strings.HasPrefix(f, "go:")) {
+			continue
+		}
 		inL, inR := unitExists(p.left.dir, f), unitExists(p.right.dir, f)
+		if file, ok := strings.CutPrefix(f, "tsc:"); ok && (inL || inR) {
+			if bb == nil {
+				bb = a.build(p.base.commit, p.base.dir)
+			}
+			if added := newErrors(bb[f], lb[f], rb[f], mb[f]); len(added) > 0 {
+				p.report.add(Finding{Layer: LayerBuild, Severity: Break, Kind: "build", Where: file,
+					Title: "doesn't type-check after merging", Detail: firstLines(strings.Join(added, "\n"), 8)})
+				found = true
+			}
+			continue
+		}
 		if (inL && lb[f] != "") || (inR && rb[f] != "") || (!inL && !inR) {
-			broken = append(broken, strings.TrimPrefix(f, "go:"))
+			broken = append(broken, f)
 			continue
 		}
 		where, title := f, "doesn't load after merging"
@@ -116,14 +136,132 @@ func (p *pair) checkBuild() bool {
 		found = true
 	}
 	if len(broken) > 0 {
-		p.report.Notes = append(p.report.Notes, "already broken on a branch by itself, so not checked: "+strings.Join(broken, ", "))
+		p.noteBroken(broken)
 	}
 	return found
 }
 
-// unitExists reports whether a build unit (a file, or "go:<dir>" for a Go
-// package) exists in a checkout.
+// noteBroken records units that fail on a branch by themselves. A merge-only
+// failure needs changes from both branches, so the build layer is unchecked
+// only when both change build inputs and one changes a broken unit.
+func (p *pair) noteBroken(broken []string) {
+	names := func(units []string) string {
+		out := make([]string, len(units))
+		for i, u := range units {
+			out[i] = strings.TrimPrefix(strings.TrimPrefix(u, "go:"), "tsc:")
+		}
+		return truncateList(out, 5)
+	}
+	hidden := p.changedBroken(broken)
+	if len(hidden) == 0 {
+		p.report.Notes = append(p.report.Notes, "already broken on a branch by itself, so not checked: "+names(broken))
+		return
+	}
+	total := max(p.buildUnits(), len(broken))
+	p.report.markUnchecked(fmt.Sprintf("build: %d of %d units already fail on a branch by themselves, including ones these branches change (%s)",
+		len(broken), total, names(hidden)))
+}
+
+// changedBroken returns the broken units either branch changes, or none when
+// a branch changes no build input.
+func (p *pair) changedBroken(broken []string) []string {
+	g := p.a.WS.Git
+	l, errL := g.ChangedFiles(p.base.commit, p.left.commit)
+	r, errR := g.ChangedFiles(p.base.commit, p.right.commit)
+	if errL != nil || errR != nil {
+		return broken
+	}
+	if !slices.ContainsFunc(l, buildInput) || !slices.ContainsFunc(r, buildInput) {
+		return nil
+	}
+	var out []string
+	for _, u := range broken {
+		if changesUnit(l, u) || changesUnit(r, u) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// notBuildInputs are file types the build layer never reads.
+var notBuildInputs = map[string]bool{".sql": true, ".prisma": true, ".md": true, ".mdx": true, ".txt": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".svg": true, ".ico": true, ".webp": true}
+
+// buildInput reports whether a changed file can affect the build layer.
+func buildInput(f string) bool {
+	return !notBuildInputs[strings.ToLower(path.Ext(f))]
+}
+
+// changesUnit reports whether changed files include a build unit: a file, or
+// any Go file of a "go:<dir>" package.
+func changesUnit(changed []string, unit string) bool {
+	if d, ok := strings.CutPrefix(unit, "go:"); ok {
+		return slices.ContainsFunc(changed, func(f string) bool { return strings.HasSuffix(f, ".go") && path.Dir(f) == d })
+	}
+	return slices.Contains(changed, strings.TrimPrefix(unit, "tsc:"))
+}
+
+const loadCheckUnit = "(load check)"
+
+// wholeCheck reports a unit that stands for a load or type check that failed
+// as a whole rather than for one file.
+func wholeCheck(unit string) bool {
+	return unit == loadCheckUnit || strings.HasPrefix(unit, "tsc:(type check ")
+}
+
+// noteWholeCheckFailure marks the build layer unchecked when the load check or
+// a type check failed as a whole on a version. It reports whether a branch
+// failed, since its TS units then have no baseline to compare against.
+func (p *pair) noteWholeCheckFailure(merge, left, right map[string]string) (noBaseline bool) {
+	for _, v := range []struct {
+		who    string
+		build  map[string]string
+		branch bool
+	}{{"the merge", merge, false}, {p.report.Left, left, true}, {p.report.Right, right, true}} {
+		for _, k := range sortedKeys(v.build) {
+			if !wholeCheck(k) {
+				continue
+			}
+			what := strings.Trim(strings.TrimPrefix(k, "tsc:"), "()")
+			reason, _, _ := strings.Cut(strings.TrimSpace(v.build[k]), "\n")
+			p.report.markUnchecked(fmt.Sprintf("build: the %s failed on %s (%s)", what, v.who, reason))
+			noBaseline = noBaseline || v.branch
+		}
+	}
+	return noBaseline
+}
+
+// buildUnits counts what the build layer checks: TS/JS files and Go packages.
+func (p *pair) buildUnits() int {
+	n := 0
+	if HasNode(p.merge.dir) {
+		for _, f := range TSFiles(p.merge.dir) {
+			if !strings.HasSuffix(f, ".tsx") && !strings.HasSuffix(f, ".jsx") {
+				n++
+			}
+		}
+	}
+	pkgs := map[string]bool{}
+	for _, s := range p.merge.code.Symbols {
+		if s.Lang != "ts" {
+			pkgs[s.Pkg] = true
+		}
+	}
+	return n + len(pkgs)
+}
+
+// truncateList joins up to max names and says how many were left out.
+func truncateList(xs []string, max int) string {
+	if len(xs) <= max {
+		return strings.Join(xs, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(xs[:max], ", "), len(xs)-max)
+}
+
+// unitExists reports whether a build unit (a file, "tsc:<file>", or
+// "go:<dir>" for a Go package) exists in a checkout.
 func unitExists(dir, unit string) bool {
+	unit = strings.TrimPrefix(unit, "tsc:")
 	if d, ok := strings.CutPrefix(unit, "go:"); ok {
 		m, _ := filepath.Glob(filepath.Join(dir, d, "*.go"))
 		return len(m) > 0
@@ -170,7 +308,13 @@ func (p *pair) checkTests() bool {
 // ---- database ----
 
 func (p *pair) checkDatabase() bool {
-	p.report.add(p.a.analyzeSchema(p)...)
+	fs := p.a.analyzeSchema(p)
+	for _, f := range fs {
+		if f.Layer == LayerDatabase && f.Kind == "note" {
+			p.report.markUnchecked("database: a branch's migrations fail on their own")
+		}
+	}
+	p.report.add(fs...)
 	return false
 }
 

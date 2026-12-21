@@ -193,10 +193,23 @@ func (goLang) Run(dir string, probes []*ProbeSpec) (map[string][]string, error) 
 
 type tsLang struct{}
 
-func (tsLang) Name() string                       { return "ts" }
-func (tsLang) Detect(dir string) bool             { return HasNode(dir) }
-func (tsLang) Build(dir string) map[string]string { return NodeLoadErrors(dir) }
-func (tsLang) Tests(dir string) testResults       { return NodeTests(dir) }
+func (tsLang) Name() string                 { return "ts" }
+func (tsLang) Detect(dir string) bool       { return HasNode(dir) }
+func (tsLang) Tests(dir string) testResults { return NodeTests(dir) }
+
+// Build type-checks with the checkout's own tsc, keyed "tsc:<file>", and
+// falls back to importing every module when there is no tsc.
+func (tsLang) Build(dir string) map[string]string {
+	errs, ok := TypeCheck(dir)
+	if !ok {
+		return NodeLoadErrors(dir)
+	}
+	res := map[string]string{}
+	for f, e := range errs {
+		res["tsc:"+f] = e
+	}
+	return res
+}
 
 func (tsLang) Probe(merged *Code, key string, cfg ProbeConfig) *ProbeSpec {
 	return BuildTSProbe(merged, key, cfg)

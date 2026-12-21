@@ -65,11 +65,12 @@ const (
 	StatusTest      Status = "test-conflict"      // a test passes on each side, fails on the merge
 	StatusBehavior  Status = "behavior-conflict"  // probes show the merge breaks one side's change
 	StatusDivergent Status = "needs-review"       // interacting changes a person should confirm
+	StatusUnchecked Status = "unchecked"          // a layer could not run, so nothing is claimed
 	StatusClean     Status = "clean"              // interacting code, no conflict found
 	StatusIndep     Status = "independent"        // changes never meet
 )
 
-var statusOrder = []Status{StatusText, StatusBuild, StatusSchema, StatusTest, StatusBehavior, StatusDivergent, StatusClean, StatusIndep}
+var statusOrder = []Status{StatusText, StatusBuild, StatusSchema, StatusTest, StatusBehavior, StatusDivergent, StatusUnchecked, StatusClean, StatusIndep}
 
 func (s Status) Rank() int {
 	for i, x := range statusOrder {
@@ -98,6 +99,7 @@ type PairReport struct {
 	Probed       int       `json:"probedFunctions"`
 	Skipped      []string  `json:"skippedFunctions,omitempty"`
 	Notes        []string  `json:"notes,omitempty"`
+	Unchecked    []string  `json:"unchecked,omitempty"` // layers that could not run, with the reason
 	Stats        Stats     `json:"stats"`
 }
 
@@ -113,6 +115,12 @@ type Stats struct {
 }
 
 func (r *PairReport) add(fs ...Finding) { r.Findings = append(r.Findings, fs...) }
+
+func (r *PairReport) markUnchecked(reason string) {
+	if !contains(r.Unchecked, reason) {
+		r.Unchecked = append(r.Unchecked, reason)
+	}
+}
 
 // Of returns the findings from one layer.
 func (r *PairReport) Of(l Layer) []Finding {
@@ -174,12 +182,18 @@ func (r *PairReport) finish() {
 			r.Status = s
 		}
 	}
+	if len(r.Unchecked) > 0 && r.Status.Rank() > StatusUnchecked.Rank() {
+		r.Status = StatusUnchecked
+	}
 }
 
 // Headline is a one-line summary of the worst finding.
 func (r *PairReport) Headline() string {
 	w := r.Worst()
 	if w == nil {
+		if r.Status == StatusUnchecked {
+			return "couldn't check: " + strings.Join(r.Unchecked, "; ")
+		}
 		if r.Status == StatusClean {
 			return "touch the same code; checked, no conflict"
 		}
