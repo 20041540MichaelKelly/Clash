@@ -475,3 +475,64 @@ func TestEveryFileBrokenMakesBuildUnchecked(t *testing.T) {
 		t.Fatalf("status %s, unchecked %v, notes %v", r.Status, r.Unchecked, r.Notes)
 	}
 }
+
+// A pre-broken file only hides a conflict when a branch changes it; a type
+// check that fails as a whole hides everything.
+func TestBrokenUnitsUncheckOnlyWhenChanged(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end")
+	}
+	analyze := func(t *testing.T, base, left, right map[string]string) *PairReport {
+		dir := t.TempDir()
+		gitIn(t, dir, "init", "-q", "-b", "main")
+		writeFiles(t, dir, base)
+		if _, ok := base["node_modules/.bin/tsc"]; ok {
+			if err := os.Chmod(filepath.Join(dir, "node_modules/.bin/tsc"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gitIn(t, dir, "add", "-A")
+		gitIn(t, dir, "commit", "-q", "-m", "base")
+		for name, files := range map[string]map[string]string{"l": left, "r": right} {
+			gitIn(t, dir, "checkout", "-q", "-b", name, "main")
+			writeFiles(t, dir, files)
+			gitIn(t, dir, "add", "-A")
+			gitIn(t, dir, "commit", "-q", "-m", name)
+		}
+		ws, _ := NewWorkspace(Git{Dir: dir})
+		defer ws.Close()
+		r, err := NewAnalyzer(ws, DefaultOptions()).AnalyzePair("l", "r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	base := map[string]string{
+		"package.json":  "{\"name\":\"x\",\"type\":\"module\"}\n",
+		"src/broken.ts": "import { nope } from './missing.ts';\nexport const b = 1;\n",
+		"src/a.ts":      "export const a = 1;\n", "src/c.ts": "export const c = 1;\n",
+	}
+	t.Run("untouched", func(t *testing.T) {
+		r := analyze(t, base, map[string]string{"src/a.ts": "export const a = 2;\n"}, map[string]string{"src/c.ts": "export const c = 2;\n"})
+		if r.Status == StatusUnchecked || len(r.Notes) == 0 {
+			t.Fatalf("status %s, unchecked %v, notes %v", r.Status, r.Unchecked, r.Notes)
+		}
+	})
+	t.Run("changed", func(t *testing.T) {
+		r := analyze(t, base, map[string]string{"src/broken.ts": "import { nope } from './missing.ts';\nexport const b = 2;\n"},
+			map[string]string{"src/c.ts": "export const c = 2;\n"})
+		if r.Status != StatusUnchecked || len(r.Unchecked) != 1 || !strings.Contains(r.Unchecked[0], "(src/broken.ts)") {
+			t.Fatalf("status %s, unchecked %v, notes %v", r.Status, r.Unchecked, r.Notes)
+		}
+	})
+	t.Run("type check crashes", func(t *testing.T) {
+		crash := map[string]string{"tsconfig.json": "{\"include\":[\"src\"]}\n", "node_modules/.bin/tsc": "#!/bin/sh\necho out of memory\nexit 3\n"}
+		for k, v := range base {
+			crash[k] = v
+		}
+		r := analyze(t, crash, map[string]string{"src/a.ts": "export const a = 2;\n"}, map[string]string{"src/c.ts": "export const c = 2;\n"})
+		if r.Status != StatusUnchecked || len(r.Unchecked) == 0 || !strings.Contains(r.Unchecked[0], "type check tsconfig.json failed") {
+			t.Fatalf("status %s, unchecked %v, notes %v", r.Status, r.Unchecked, r.Notes)
+		}
+	})
+}

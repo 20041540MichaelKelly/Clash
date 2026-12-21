@@ -213,6 +213,15 @@ func (g Git) Checkout(commit, dir string) error {
 	return nil
 }
 
+// ChangedFiles lists the files that differ between two commits.
+func (g Git) ChangedFiles(from, to string) ([]string, error) {
+	out, err := g.run("diff", "--name-only", "--no-renames", from, to)
+	if err != nil || out == "" {
+		return nil, err
+	}
+	return strings.Split(out, "\n"), nil
+}
+
 // Subject returns a commit's first line, for reports.
 func (g Git) Subject(ref string) string {
 	s, _ := g.run("log", "-1", "--format=%s", ref)
