@@ -49,7 +49,10 @@ var pipeline = []check{
 	{"behaviour", (*pair).checkBehaviour},
 }
 
-// AnalyzePair merges two branches in memory and runs every check.
+// AnalyzePair merges two branches in memory and runs every check. With
+// Options.Base set, both are first brought up to date with the base branch;
+// when one of the two is the base branch, the pair shows what merging the
+// other one now would do.
 func (a *Analyzer) AnalyzePair(left, right string) (*PairReport, error) {
 	g := a.WS.Git
 	r := &PairReport{Left: left, Right: right, LeftTitle: g.Subject(left), RightTitle: g.Subject(right)}
@@ -66,11 +69,27 @@ func (a *Analyzer) AnalyzePair(left, right string) (*PairReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	if a.Opt.Base != "" {
+		tip, err := g.Resolve(a.Opt.Base)
+		if err != nil {
+			return nil, err
+		}
+		if r.WithBase = lc == tip || rc == tip; !r.WithBase {
+			var ok bool
+			if lc, rc, bc, ok, err = a.updatePair(r, lc, rc, bc, tip); err != nil || !ok {
+				return r, err
+			}
+		}
+	}
 	m, err := g.VirtualMerge(lc, rc)
 	if err != nil {
 		return nil, err
 	}
-	r.AutoResolved = m.AutoResolved
+	for _, f := range m.AutoResolved {
+		if !contains(r.AutoResolved, f) {
+			r.AutoResolved = append(r.AutoResolved, f)
+		}
+	}
 	if len(m.Conflicts) > 0 {
 		r.add(Finding{Layer: LayerGit, Severity: Info, Kind: "git-conflict", Where: strings.Join(m.Conflicts, ", "),
 			Title: "git can't merge " + strings.Join(m.Conflicts, ", ") + "; deeper checks run once that's fixed"})
@@ -90,6 +109,42 @@ func (a *Analyzer) AnalyzePair(left, right string) (*PairReport, error) {
 		}
 	}
 	return r, nil
+}
+
+// updatePair brings both branches, and the commit they share, up to date with
+// the tip of the base branch. ok is false when a branch conflicts with the
+// base by itself, which is reported.
+func (a *Analyzer) updatePair(r *PairReport, left, right, base, tip string) (l, rr, b string, ok bool, err error) {
+	ok = true
+	var out [2]string
+	for i, side := range []struct{ name, commit string }{{r.Left, left}, {r.Right, right}} {
+		m, err := a.update(side.commit, tip)
+		if err != nil {
+			return "", "", "", false, err
+		}
+		if len(m.Conflicts) > 0 {
+			ok = false
+			files := strings.Join(m.Conflicts, ", ")
+			r.add(Finding{Layer: LayerGit, Severity: Info, Kind: kindBaseConflict, Where: files,
+				Title: fmt.Sprintf("%s conflicts with %s itself in %s; deeper checks run once it's updated", short(side.name), short(a.Opt.Base), files)})
+		}
+		for _, f := range m.AutoResolved {
+			if !contains(r.AutoResolved, f) {
+				r.AutoResolved = append(r.AutoResolved, f)
+			}
+		}
+		out[i] = m.Commit
+	}
+	if !ok {
+		return "", "", "", false, nil
+	}
+	// Work both branches already share (a stack of pull requests, say) belongs
+	// to the starting point, not to either of them.
+	if m, err := a.update(base, tip); err == nil && len(m.Conflicts) == 0 {
+		return out[0], out[1], m.Commit, true, nil
+	}
+	b, err = a.WS.Git.MergeBase(out[0], out[1])
+	return out[0], out[1], b, err == nil, err
 }
 
 // ---- build ----
@@ -138,7 +193,34 @@ func (p *pair) checkBuild() bool {
 	if len(broken) > 0 {
 		p.noteBroken(broken)
 	}
+	p.noteBuiltPackages()
 	return found
+}
+
+// noteBuiltPackages marks the build layer unchecked when a branch changes a
+// workspace package the others only see through its build output.
+func (p *pair) noteBuiltPackages() {
+	built := p.a.WS.BuiltPackages()
+	if len(built) == 0 {
+		return
+	}
+	l, r, ok := p.changedFiles()
+	if !ok || !slices.ContainsFunc(l, buildInput) || !slices.ContainsFunc(r, buildInput) {
+		return
+	}
+	for _, dir := range sortedKeys(built) {
+		if slices.ContainsFunc(append(l[:len(l):len(l)], r...), func(f string) bool { return strings.HasPrefix(f, dir+"/") && buildInput(f) }) {
+			p.report.markUnchecked(fmt.Sprintf("build: %s is imported through build output that isn't in git, so changes to its source aren't seen by the packages using it", built[dir]))
+		}
+	}
+}
+
+// changedFiles lists what each branch changed since the base.
+func (p *pair) changedFiles() (left, right []string, ok bool) {
+	g := p.a.WS.Git
+	l, errL := g.ChangedFiles(p.base.commit, p.left.commit)
+	r, errR := g.ChangedFiles(p.base.commit, p.right.commit)
+	return l, r, errL == nil && errR == nil
 }
 
 // noteBroken records units that fail on a branch by themselves. A merge-only
@@ -165,10 +247,8 @@ func (p *pair) noteBroken(broken []string) {
 // changedBroken returns the broken units either branch changes, or none when
 // a branch changes no build input.
 func (p *pair) changedBroken(broken []string) []string {
-	g := p.a.WS.Git
-	l, errL := g.ChangedFiles(p.base.commit, p.left.commit)
-	r, errR := g.ChangedFiles(p.base.commit, p.right.commit)
-	if errL != nil || errR != nil {
+	l, r, ok := p.changedFiles()
+	if !ok {
 		return broken
 	}
 	if !slices.ContainsFunc(l, buildInput) || !slices.ContainsFunc(r, buildInput) {
@@ -279,7 +359,10 @@ func (p *pair) checkTests() bool {
 		return false
 	}
 	a := p.a
-	lt, rt, mt := a.runTests(p.left.commit, p.left.dir), a.runTests(p.right.commit, p.right.dir), a.runTests(p.merge.commit, p.merge.dir)
+	l, r, m := a.runTests("first", p.left.commit, p.left.dir), a.runTests("first", p.right.commit, p.right.dir), a.runTests("first", p.merge.commit, p.merge.dir)
+	p.noteTestProblems(l, r, m)
+	lt, rt, mt := l.res, r.res, m.res
+	var flaky []string
 	for _, k := range sortedKeys(mt) {
 		if mt[k].pass {
 			continue
@@ -287,6 +370,11 @@ func (p *pair) checkTests() bool {
 		lo, inL := lt[k]
 		ro, inR := rt[k]
 		if (!inL && !inR) || (inL && !lo.pass) || (inR && !ro.pass) {
+			continue
+		}
+		// A failure seen once may be a flaky test: it must repeat.
+		if again, ran := a.runTests("again", p.merge.commit, p.merge.dir).res[k]; ran && again.pass {
+			flaky = append(flaky, strings.SplitN(k, " ", 2)[1])
 			continue
 		}
 		from := "both branches"
@@ -297,12 +385,34 @@ func (p *pair) checkTests() bool {
 			from = short(p.report.Right)
 		}
 		parts := strings.SplitN(k, " ", 2)
+		if parts[1] == testFileLoads {
+			p.report.add(Finding{Layer: LayerTests, Severity: Break, Kind: "test", Where: strings.TrimPrefix(parts[0], "node:"),
+				Title: fmt.Sprintf("runs on %s, doesn't load after merging", from), Detail: mt[k].output})
+			continue
+		}
 		p.report.add(Finding{Layer: LayerTests, Severity: Break, Kind: "test",
 			Where:  fmt.Sprintf("“%s”", parts[1]),
 			Title:  fmt.Sprintf("passes on %s, fails after merging", from),
 			Detail: strings.TrimSpace(strings.TrimPrefix(parts[0], "node:") + "\n" + mt[k].output)})
 	}
+	if len(flaky) > 0 {
+		p.report.Notes = append(p.report.Notes, "failed once after merging and passed on a second run, so treated as flaky: "+truncateList(flaky, 5))
+	}
 	return false
+}
+
+// noteTestProblems marks the tests layer unchecked when a suite could not run
+// and both branches change something a test could notice.
+func (p *pair) noteTestProblems(runs ...testRun) {
+	l, r, ok := p.changedFiles()
+	if ok && (!slices.ContainsFunc(l, buildInput) || !slices.ContainsFunc(r, buildInput)) {
+		return
+	}
+	for _, run := range runs {
+		for _, reason := range run.problems {
+			p.report.markUnchecked("tests: " + reason)
+		}
+	}
 }
 
 // ---- database ----

@@ -40,6 +40,39 @@ func (g Git) MergeBase(a, b string) (string, error) {
 	return g.run("merge-base", a, b)
 }
 
+// Behind reports whether base has commits that ref does not, so that merging
+// ref would combine it with code it was never tested against.
+func (g Git) Behind(ref, base string) bool {
+	tip, err := g.Resolve(base)
+	if err != nil {
+		return false
+	}
+	c, err := g.Resolve(ref)
+	if err != nil {
+		return false
+	}
+	mb, err := g.MergeBase(c, tip)
+	return err == nil && mb != tip && mb != c
+}
+
+// Update brings a commit up to date with the tip of the base branch, the way
+// GitHub's "Update branch" button does, but in memory. A commit that already
+// contains the tip is returned as it is, and one the tip contains becomes the
+// tip.
+func (g Git) Update(commit, tip string) (MergeResult, error) {
+	mb, err := g.MergeBase(commit, tip)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	switch mb {
+	case tip:
+		return MergeResult{Commit: commit}, nil
+	case commit:
+		return MergeResult{Commit: tip}, nil
+	}
+	return g.VirtualMerge(commit, tip)
+}
+
 // MergeResult is a merge computed without touching any working tree.
 type MergeResult struct {
 	Commit       string   // synthetic merge commit (empty if conflicted)
@@ -185,30 +218,32 @@ func (g Git) replaceInTree(tree string, files map[string][]byte) (string, error)
 	return runEnv(nil, "write-tree")
 }
 
-// Checkout materialises a commit into a fresh directory with `git archive`,
-// which is faster and leaves no worktree bookkeeping behind.
+// Checkout writes a commit's files into dir. It goes through a private index
+// rather than `git archive`, which leaves out files marked export-ignore
+// (often the tests). When g.Dir is a subdirectory of the repository, only
+// that subtree is written.
 func (g Git) Checkout(commit, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	archive := exec.Command("git", "archive", "--format=tar", commit)
-	archive.Dir = g.Dir
-	untar := exec.Command("tar", "-x", "-C", dir)
-	pipe, err := archive.StdoutPipe()
+	gitDir, err := g.run("rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return err
 	}
-	untar.Stdin = pipe
-	var errb bytes.Buffer
-	untar.Stderr = &errb
-	if err := untar.Start(); err != nil {
-		return err
+	prefix, _ := g.run("rev-parse", "--show-prefix")
+	tree := commit
+	if prefix = strings.TrimSuffix(prefix, "/"); prefix != "" {
+		tree += ":" + prefix
 	}
-	if err := archive.Run(); err != nil {
-		return fmt.Errorf("git archive %s: %w", commit, err)
-	}
-	if err := untar.Wait(); err != nil {
-		return fmt.Errorf("tar: %v %s", err, errb.String())
+	index := dir + ".index"
+	defer os.Remove(index)
+	for _, args := range [][]string{{"read-tree", tree}, {"checkout-index", "--all", "--force", "--quiet"}} {
+		cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_DIR="+gitDir, "GIT_WORK_TREE="+dir, "GIT_INDEX_FILE="+index)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("git %s %s: %v: %s", args[0], tree, err, firstLines(string(out), 3))
+		}
 	}
 	return nil
 }
@@ -241,9 +276,12 @@ type Workspace struct {
 	// predate Go modules (used when replaying old history).
 	GoModule string
 
-	// NodeModules, when set, is linked into each checkout, so type checks
-	// and imports find the project's npm packages.
+	// NodeModules, when set, is linked into each checkout, so type checks,
+	// tests and imports find the project's npm packages.
 	NodeModules string
+
+	builtMu sync.Mutex
+	built   map[string]string // workspace package dir → name, see BuiltPackages
 }
 
 type checkout struct {
@@ -256,7 +294,7 @@ func NewWorkspace(g Git) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Workspace{Git: g, Root: root, locks: map[string]*sync.Mutex{}}, nil
+	return &Workspace{Git: g, Root: root, locks: map[string]*sync.Mutex{}, built: map[string]string{}}, nil
 }
 
 // Dir returns a checkout of a commit, creating it once.
@@ -268,7 +306,7 @@ func (w *Workspace) Dir(commit string) (string, error) {
 			err = synthesizeGoMod(d, w.GoModule)
 		}
 		if err == nil && w.NodeModules != "" {
-			err = linkNodeModules(w.NodeModules, d)
+			err = w.linkNodeModules(w.NodeModules, d)
 		}
 		return checkout{d, err}
 	})
@@ -327,32 +365,6 @@ func synthesizeGoMod(dir, module string) error {
 		module = m // the import path the code itself used at the time
 	}
 	return os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module "+module+"\n\ngo 1.16\n"), 0o644)
-}
-
-// linkNodeModules symlinks a node_modules directory into a checkout, plus
-// any node_modules of packages up to two levels below it (workspaces).
-func linkNodeModules(src, dir string) error {
-	src, err := filepath.Abs(src)
-	if err != nil {
-		return err
-	}
-	root := filepath.Dir(src)
-	for _, pat := range []string{"*/node_modules", "*/*/node_modules"} {
-		m, _ := filepath.Glob(filepath.Join(root, pat))
-		for _, nm := range m {
-			rel, _ := filepath.Rel(root, nm)
-			if strings.Contains(filepath.Dir(rel), "node_modules") || !fileExists(dir, filepath.Dir(rel)) || fileExists(dir, rel) {
-				continue
-			}
-			if err := os.Symlink(nm, filepath.Join(dir, rel)); err != nil {
-				return err
-			}
-		}
-	}
-	if fileExists(dir, "node_modules") {
-		return nil
-	}
-	return os.Symlink(src, filepath.Join(dir, "node_modules"))
 }
 
 // Lock serialises work that writes into a checkout (probe files, helper

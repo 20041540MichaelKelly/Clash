@@ -22,7 +22,7 @@ finds every broken merge with no false alarms; replaying 143 real merges from
 | ⊘ git | git can't merge the files (reported for completeness, never fails the check) | ✓ | ✓ | ✓ |
 | ✖ build | each side compiles, the merge doesn't (rename + new caller) | `go build` + test compile | `tsc --noEmit` per tsconfig when the repo has tsc (`-node-modules`), else imports every module | — |
 | ✖ database | migrations or schema break only when combined | — | — | migrations replayed in SQLite, both deploy orders, schema.prisma drift, code using removed fields |
-| ✖ tests | a test passes on its own branch, fails after merge | `go test -json` | `node --test` (TAP) | — |
+| ✖ tests | a test passes on its own branch, fails after merge | `go test -json` | Vitest, Jest or `node --test` | — |
 | ✖ behaviour | no test notices, but the merge breaks one side's change | generated probe tests | generated probes run in Node | — |
 | ⚠ review | both changes interact in a way a human should confirm | ✓ | ✓ | order-dependent or divergent schema |
 
@@ -94,6 +94,18 @@ What it found:
   pure rename. Clash detects the rename, calls the old name on older versions,
   and marks the pair ✓.
 
+## Always checked against today's base branch
+
+Open pull requests start from different, often old, commits of `main`. Clash
+first brings every branch up to date with the tip of the base branch
+(`-base`, default `main`), in memory, and then merges the pair. A pair is
+judged on what `main` would really become, and what `main` gained since a
+branch started is never blamed on the other pull request.
+
+A branch that is behind also gets a pair with the base branch itself. If
+`main` moved under a green PR and merging it today would break, the report
+says so (`-base-check=false` turns this off).
+
 ## How the behaviour check works
 
 1. **Where can they meet?** Clash parses each version (Go via `go/ast`;
@@ -163,6 +175,8 @@ Clash handles them so they don't hide the real problems:
 - **Ordinary git conflicts** in code are listed at the end of the report and
   never fail the check: GitHub already shows them. Use `-fail-on-git-conflict`
   if you want them to.
+- **Flaky tests:** a test that fails after merging is run again. If it then
+  passes, it is noted as flaky and not reported as a conflict.
 - **Skip branches** with `-exclude 'dependabot/*' -exclude staging`
   (repeatable globs). The GitHub Action skips draft and bot PRs by default
   (`include-drafts`, `include-bots`).
@@ -196,11 +210,25 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # For Vitest, Jest and tsc, install the project's packages first:
+      # - uses: actions/setup-node@v4
+      #   with: { node-version: 22 }
+      # - run: npm ci
       - uses: 20041540MichaelKelly/Clash@main
         # with:
         #   fail-on-conflict: "true"   # block merging on definite breakages
         #   args: "-exclude staging"
 ```
+
+### Pull requests from forks
+
+Clash builds, tests and calls the code of every pull request it compares. A
+pull request from this repository runs with a write token and your secrets,
+so its run skips pull requests from forks and lists them in the report. A
+fork's own run gets a read-only token and compares against everything.
+`include-forks: "true"` turns this off; use it only when you trust everyone
+who can open a pull request. The action refuses to run on
+`pull_request_target`.
 
 ## Limits (prototype)
 
@@ -211,13 +239,21 @@ jobs:
   which catches load failures (missing exports, syntax errors), not type
   errors. `.tsx`/`.jsx` React
   components are parsed for the call graph but not rendered or probed. Logic in
-  hooks and utils is. Tests run with `node --test`; Jest/Vitest suites are
-  not run yet. Only exported, non-generic functions with typeable parameters
-  are probed.
+  hooks and utils is. Only exported, non-generic functions with typeable
+  parameters are probed.
+- **Vitest and Jest** run with the project's installed copy, found through
+  the `test` script, a config file or `package.json`, up to two directories
+  deep. If it isn't installed, or the run dies, the pair is reported as
+  unchecked, not safe. All versions share one `node_modules`, so a branch
+  that adds a dependency is checked without it.
+- **Monorepos:** npm, yarn and pnpm workspace packages are taken from the
+  version being checked. A package imported through build output that isn't
+  in git (`dist/`) can't be; if a branch changes one, the pair is unchecked.
 - **SQL:** replayed in SQLite. Postgres migrations work when SQLite can run
   them; `CREATE TYPE`, foreign-key `ADD CONSTRAINT` and extensions are skipped
-  with a note. MySQL-specific syntax is not supported. A production version
-  would replay in a disposable Postgres/MySQL container.
+  with a note. MySQL migrations are translated to SQLite first; statements
+  that can't be are noted. A production version would replay in a disposable
+  Postgres/MySQL container.
 - **Go:** generic functions are not probed, and parameters of pointer,
   interface, function or channel types, or types from other packages, are not
   generated. Condition seeding is Go only.
@@ -314,6 +350,8 @@ conditions.go condition seeding (comparisons, constants, map keys, callees)
 replay.go     replaying a repository's past merges
 tsprobe.go    TypeScript input generation; Node probe runner
 node.go       Node helpers: resolver hook, probe runner, load check, TAP, SQLite
+suites.go     Vitest and Jest: discovery, runs, reports
+nodemodules.go  linking installed packages into checkouts, monorepo packages
 tsc.go        TypeScript type check: projects, diagnostics, errors new in a merge
 sql.go        migrations: discovery, replay, three-way schema check, Prisma
 report.go     grid, terminal details, PR comment / job summary

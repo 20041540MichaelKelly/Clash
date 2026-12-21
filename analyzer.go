@@ -17,6 +17,13 @@ type Options struct {
 	Workers  int   // pairs analysed in parallel
 	Seed     int64 // varies input generation, for repeated trials
 
+	// Base is the branch pull requests merge into. When set, every branch is
+	// first brought up to date with it, so a pair is judged on what merging
+	// both would really produce. Without it, a pair is judged from the commit
+	// the two branches share, and whatever the base gained since one of them
+	// started looks like the other's work.
+	Base string
+
 	// Ablation switches, used to measure what each design choice is worth.
 	// All default to the full method.
 	NoLiterals   bool // random inputs only, no literals from the code
@@ -73,6 +80,16 @@ type probeRun struct {
 	err error
 }
 
+type testRun struct {
+	res      testResults
+	problems []string // why a suite could not run
+}
+
+type updated struct {
+	MergeResult
+	err error
+}
+
 type parsed struct {
 	code *Code
 	dir  string
@@ -88,7 +105,8 @@ type Analyzer struct {
 
 	code    memo[parsed]
 	builds  memo[map[string]string]
-	tests   memo[testResults]
+	tests   memo[testRun]
+	updates memo[updated]
 	probes  memo[probeRun]
 	schemas memo[SchemaState]
 }
@@ -112,6 +130,15 @@ func (a *Analyzer) parse(commit string) (*Code, string, error) {
 	return p.code, p.dir, p.err
 }
 
+// update brings a commit up to date with the base branch, once per commit.
+func (a *Analyzer) update(commit, tip string) (MergeResult, error) {
+	u := a.updates.get(commit, func() updated {
+		m, err := a.WS.Git.Update(commit, tip)
+		return updated{m, err}
+	})
+	return u.MergeResult, u.err
+}
+
 // build returns compile/load errors for every language in a checkout.
 func (a *Analyzer) build(commit, dir string) map[string]string {
 	return a.builds.get(commit, func() map[string]string {
@@ -131,18 +158,24 @@ func (a *Analyzer) build(commit, dir string) map[string]string {
 	})
 }
 
-func (a *Analyzer) runTests(commit, dir string) testResults {
-	return a.tests.get(commit, func() testResults {
+// runTests runs every test suite in a checkout. As with probes, the label
+// separates a first run from a re-run, which must really execute again.
+func (a *Analyzer) runTests(label, commit, dir string) testRun {
+	return a.tests.get(label+"\x00"+commit, func() testRun {
 		unlock := a.WS.Lock(dir)
 		defer unlock()
-		out := testResults{}
+		start := time.Now()
+		out := testRun{res: testResults{}}
 		for _, l := range Languages {
 			if l.Detect(dir) {
-				for k, v := range l.Tests(dir) {
-					out[k] = v
+				res, problems := l.Tests(dir)
+				for k, v := range res {
+					out.res[k] = v
 				}
+				out.problems = append(out.problems, problems...)
 			}
 		}
+		a.logf("tests %s %s: %d tests in %s", label, filepath.Base(dir), len(out.res), time.Since(start).Round(time.Millisecond))
 		return out
 	})
 }

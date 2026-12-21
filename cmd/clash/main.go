@@ -24,7 +24,8 @@ import (
 
 func main() {
 	repo := flag.String("repo", ".", "path to the git repository")
-	base := flag.String("base", "main", "base branch (excluded by -all)")
+	base := flag.String("base", "main", "branch the others merge into; they are brought up to date with it before checking")
+	baseCheck := flag.Bool("base-check", true, "also check branches that are behind the base branch against its latest commit")
 	all := flag.Bool("all", false, "check every local branch except the base")
 	focus := flag.String("focus", "", "only pair this branch with the others (PR mode)")
 	format := flag.String("format", "text", "text | markdown | json")
@@ -46,6 +47,10 @@ func main() {
 	if *replay != 0 {
 		runReplay(g, *base, *skip, *replay, *module, *inputs, !*noTests, *workers, *seed, *format, *verbose)
 		return
+	}
+	baseRef := resolveBase(g, *base)
+	if baseRef != "" {
+		*base = baseRef
 	}
 	branches := flag.Args()
 	if *all {
@@ -72,13 +77,13 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	defer ws.Close()
 	ws.NodeModules = *nodeModules
 	if nm := filepath.Join(*repo, "node_modules"); ws.NodeModules == "" && isDir(nm) {
 		ws.NodeModules = nm
 	}
 	opt := clash.DefaultOptions()
 	opt.Inputs, opt.RunTests, opt.Workers, opt.Seed = *inputs, !*noTests, *workers, *seed
+	opt.Base = baseRef
 	if *verbose {
 		opt.Log = logStderr
 	}
@@ -92,6 +97,18 @@ func main() {
 			}
 		}
 	}
+	if *baseCheck && baseRef != "" && !contains(branches, baseRef) {
+		stale := false
+		for _, b := range branches {
+			if (*focus == "" || b == *focus) && g.Behind(b, baseRef) {
+				pairs = append(pairs, [2]string{baseRef, b})
+				stale = true
+			}
+		}
+		if stale {
+			branches = append([]string{baseRef}, branches...)
+		}
+	}
 	var mu sync.Mutex
 	done := 0
 	results, err := an.RunPairs(pairs, func(l, r string) {
@@ -100,6 +117,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  [%d/%d] %s × %s\n", done, len(pairs), l, r)
 		mu.Unlock()
 	})
+	ws.Close() // the exits below skip deferred calls
 	if err != nil {
 		fail(err)
 	}
@@ -168,6 +186,34 @@ func runReplay(g clash.Git, base string, skip, n int, module string, inputs int,
 		}
 	}
 	fmt.Println(clash.ReplaySummary(results))
+}
+
+// resolveBase finds the base branch: the name given, or its remote copy when
+// there is no local one. Without -base, it also tries the remote's default
+// branch and master. It returns "" when a default can't be found, and then
+// pairs are judged from the commit the two branches share.
+func resolveBase(g clash.Git, name string) string {
+	explicit := false
+	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "base" })
+	try := []string{name, "origin/" + name}
+	if !explicit {
+		try = append(try, "origin/HEAD", "master", "origin/master")
+	}
+	for _, ref := range try {
+		if _, err := g.Resolve(ref); err == nil {
+			if ref == "origin/HEAD" { // name the branch it points to
+				if out, err := exec.Command("git", "-C", g.Dir, "rev-parse", "--abbrev-ref", ref).Output(); err == nil {
+					ref = strings.TrimSpace(string(out))
+				}
+			}
+			return ref
+		}
+	}
+	if explicit {
+		fail(fmt.Errorf("base branch %q not found", name))
+	}
+	fmt.Fprintln(os.Stderr, "clash: no main or master branch found; pass -base to check branches against the latest base")
+	return ""
 }
 
 func logStderr(format string, args ...interface{}) {

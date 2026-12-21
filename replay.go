@@ -143,7 +143,7 @@ func Replay(g Git, scenarios []Scenario, opt Options, goModule string, progress 
 
 // ReplaySummary is a one-line count for the command line.
 func ReplaySummary(rs []*ReplayResult) string {
-	brk, review, git, safe, errs := 0, 0, 0, 0, 0
+	brk, review, git, unchecked, safe, errs := 0, 0, 0, 0, 0, 0
 	for _, r := range rs {
 		switch {
 		case r.Report == nil:
@@ -154,10 +154,16 @@ func ReplaySummary(rs []*ReplayResult) string {
 			review++
 		case r.Report.Status == StatusText:
 			git++
+		case r.Report.Status == StatusUnchecked:
+			unchecked++
 		default:
 			safe++
 		}
 	}
-	return fmt.Sprintf("%d merges: %d break, %d to review, %d git conflicts, %d safe, %d errors",
+	s := fmt.Sprintf("%d merges: %d break, %d to review, %d git conflicts, %d safe, %d errors",
 		len(rs), brk, review, git, safe, errs)
+	if unchecked > 0 {
+		s += fmt.Sprintf(", %d unchecked", unchecked)
+	}
+	return s
 }

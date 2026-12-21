@@ -152,6 +152,9 @@ func (r *Run) WriteText(w io.Writer) {
 	for _, p := range r.sortedPairs() {
 		switch p.Status {
 		case StatusText:
+			if len(baseConflicts([]*PairReport{p})) > 0 {
+				continue
+			}
 			gitPairs = append(gitPairs, fmt.Sprintf("  %s × %s: %s", short(p.Left), short(p.Right), p.Findings[0].Where))
 			continue
 		case StatusClean, StatusIndep:
@@ -166,6 +169,12 @@ func (r *Run) WriteText(w io.Writer) {
 	}
 	if len(gitPairs) > 0 {
 		fmt.Fprintf(w, "\n%s\nOrdinary git conflicts (fix by hand, then Clash checks what's underneath):\n%s\n", strings.Repeat("─", 72), strings.Join(gitPairs, "\n"))
+	}
+	if stuck := baseConflicts(r.Pairs); len(stuck) > 0 {
+		fmt.Fprintf(w, "\n%s\nCan't merge even alone:\n", strings.Repeat("─", 72))
+		for _, s := range stuck {
+			fmt.Fprintf(w, "  %s\n", s)
+		}
 	}
 	breaks, review, git, safe, unchecked := counts(r.Pairs)
 	summary := fmt.Sprintf("%d break, %d to review, %d git conflicts, %d safe", breaks, review, git, safe)
@@ -188,6 +197,20 @@ func uncheckedReasons(ps []*PairReport) []string {
 		for _, u := range p.Unchecked {
 			if !contains(out, u) {
 				out = append(out, u)
+			}
+		}
+	}
+	return out
+}
+
+// baseConflicts lists, once each, the branches git can't merge into the base
+// branch even without another pull request.
+func baseConflicts(ps []*PairReport) []string {
+	var out []string
+	for _, p := range ps {
+		for _, f := range p.Findings {
+			if f.Kind == kindBaseConflict && !contains(out, f.Title) {
+				out = append(out, f.Title)
 			}
 		}
 	}
@@ -280,24 +303,50 @@ func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 		}
 		return "`" + other(p) + "`"
 	}
-	breaks, review, git, safe, unchecked := counts(pairs)
+	// Pairs with the base branch itself are not about another pull request,
+	// so the headline counts them apart.
+	var others, withBase []*PairReport
+	for _, p := range pairs {
+		if p.WithBase {
+			withBase = append(withBase, p)
+		} else {
+			others = append(others, p)
+		}
+	}
+	breaks, review, git, safe, unchecked := counts(others)
+	baseBreaks, baseReview, _, _, baseUnchecked := counts(withBase)
 	subject := "These branches"
 	if focus != "" {
 		subject = "This PR"
+	}
+	baseName := "the base branch"
+	if len(withBase) > 0 {
+		baseName = "`" + other(withBase[0]) + "`"
 	}
 
 	fmt.Fprintln(w, "<!-- clash -->") // lets the GitHub Action find and update its comment
 	fmt.Fprintln(w, "### 🔀 Clash")
 	fmt.Fprintln(w)
+	if baseBreaks > 0 {
+		if focus != "" {
+			fmt.Fprintf(w, "**This PR breaks with the latest %s**, which changed after this branch started. Update the branch to see it in your own CI.\n\n", baseName)
+		} else {
+			fmt.Fprintf(w, "**%s with the latest base branch**, which changed after they started.\n\n", plural(baseBreaks, "branch breaks", "branches break"))
+		}
+	}
 	switch {
 	case breaks > 0:
 		fmt.Fprintf(w, "**%s breaks when merged with %s.** Each branch passes on its own; the problem only appears in the combination.\n", subject, plural(breaks, "other open PR", "other open PRs"))
 	case review > 0:
 		fmt.Fprintf(w, "**Nothing breaks, but %s.**\n", plural(review, "merge needs a second look", "merges need a second look"))
-	case unchecked > 0:
+	case baseBreaks > 0:
+	case baseReview > 0:
+		fmt.Fprintf(w, "**Nothing breaks, but the merge with the latest %s needs a second look.**\n", baseName)
+	case unchecked+baseUnchecked > 0:
+		unchecked := unchecked + baseUnchecked
 		fmt.Fprintf(w, "**No conflicts found, but %s couldn't be fully checked.**\n", plural(unchecked, "merge", "merges"))
 	default:
-		fmt.Fprintf(w, "**No conflicts with %s.** ✅\n", plural(len(pairs), "other open PR", "other open PRs"))
+		fmt.Fprintf(w, "**No conflicts with %s.** ✅\n", plural(len(others), "other open PR", "other open PRs"))
 	}
 	fmt.Fprintln(w)
 
@@ -338,11 +387,14 @@ func (r *Run) WriteMarkdown(w io.Writer, focus string) {
 	if git > 0 {
 		var names []string
 		for _, p := range pairs {
-			if p.Status == StatusText {
+			if p.Status == StatusText && !p.WithBase && len(baseConflicts([]*PairReport{p})) == 0 {
 				names = append(names, cell(p))
 			}
 		}
-		foot = append(foot, "git conflicts with "+strings.Join(names, ", ")+" (fix those first; Clash checks underneath on the next push)")
+		if len(names) > 0 {
+			foot = append(foot, "git conflicts with "+strings.Join(names, ", ")+" (fix those first; Clash checks underneath on the next push)")
+		}
+		foot = append(foot, baseConflicts(pairs)...)
 	}
 	if n := autoResolvedPairs(pairs); n > 0 {
 		foot = append(foot, fmt.Sprintf("lockfile conflicts resolved automatically in %s", plural(n, "pair", "pairs")))

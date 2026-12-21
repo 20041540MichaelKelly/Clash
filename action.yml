@@ -25,6 +25,13 @@ inputs:
   include-bots:
     description: Also compare against bot pull requests (Dependabot, Renovate)
     default: "false"
+  include-forks:
+    description: >
+      Also compare against pull requests from forks. Clash runs the code of
+      every pull request it compares, so on a pull request from this
+      repository, whose job has a write token and secrets, this lets anyone
+      who can open a pull request run code with them.
+    default: "false"
   args:
     description: Extra command-line flags for clash, e.g. "-exclude staging -inputs 100"
     default: ""
@@ -56,7 +63,18 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         SELF: ${{ github.event.pull_request.number }}
         BASE: ${{ inputs.base || github.event.pull_request.base.ref }}
+        EVENT: ${{ github.event_name }}
+        SELF_IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        DRAFTS: ${{ inputs.include-drafts }}
+        BOTS: ${{ inputs.include-bots }}
+        FORKS: ${{ inputs.include-forks }}
       run: |
+        # Clash builds and tests pull requests. pull_request_target would run
+        # that code with the repository's secrets and a write token.
+        if [ "$EVENT" = "pull_request_target" ]; then
+          echo "::error::Clash runs the code of pull requests, which is not safe on pull_request_target. Use the pull_request event."
+          exit 1
+        fi
         if [ -z "$SELF" ]; then
           echo "::warning::Clash runs on pull_request events; nothing to check."
           echo "count=0" >> "$GITHUB_OUTPUT"
@@ -68,12 +86,21 @@ runs:
         fi
         git fetch --quiet --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
         FILTER='.[]'
-        if [ "${{ inputs.include-drafts }}" != "true" ]; then FILTER="$FILTER | select(.isDraft | not)"; fi
-        if [ "${{ inputs.include-bots }}" != "true" ]; then FILTER="$FILTER | select(.author.is_bot | not)"; fi
+        if [ "$DRAFTS" != "true" ]; then FILTER="$FILTER | select(.isDraft | not)"; fi
+        if [ "$BOTS" != "true" ]; then FILTER="$FILTER | select(.author.is_bot | not)"; fi
+        # A pull request from a fork gets a read-only token and no secrets, so
+        # its own run can compare against everything.
+        NOFORKS=""
+        if [ "$FORKS" != "true" ] && [ "$SELF_IS_FORK" != "true" ]; then NOFORKS=" | select(.isCrossRepository | not)"; fi
+        PRS=$(gh pr list --base "$BASE" --state open --limit 200 --json number,isDraft,author,isCrossRepository)
+        if [ -n "$NOFORKS" ]; then
+          SKIPPED=$(jq -r --argjson self "$SELF" "[$FILTER | select(.isCrossRepository) | select(.number != \$self) | \"#\\(.number)\"] | join(\", \")" <<< "$PRS")
+          if [ -n "$SKIPPED" ]; then echo "::notice::Not compared, because they come from forks: $SKIPPED (see include-forks)."; fi
+          echo "skipped=$SKIPPED" >> "$GITHUB_OUTPUT"
+        fi
         BRANCHES=""
         COUNT=0
-        for n in $( (echo "$SELF"; gh pr list --base "$BASE" --state open --limit 200 \
-              --json number,isDraft,author --jq "$FILTER | .number") | sort -un); do
+        for n in $( (echo "$SELF"; jq -r "$FILTER$NOFORKS | .number" <<< "$PRS") | sort -un); do
           git fetch --quiet --no-tags origin "+refs/pull/$n/head:refs/clash/pr-$n"
           BRANCHES="$BRANCHES refs/clash/pr-$n"
           COUNT=$((COUNT + 1))
@@ -88,6 +115,8 @@ runs:
         SELF: ${{ github.event.pull_request.number }}
         BRANCHES: ${{ steps.fetch.outputs.branches }}
         COUNT: ${{ steps.fetch.outputs.count }}
+        SKIPPED: ${{ steps.fetch.outputs.skipped }}
+        BASE: ${{ inputs.base || github.event.pull_request.base.ref }}
       run: |
         if [ "${COUNT:-0}" -lt 2 ]; then
           printf '<!-- clash -->\n### 🔀 Clash\n\nNo other open pull requests to check against yet. ✅\n' > clash-report.md
@@ -96,7 +125,7 @@ runs:
         else
           set +e
           # shellcheck disable=SC2086
-          "$RUNNER_TEMP/clash" -repo . -focus "refs/clash/pr-$SELF" -format markdown ${{ inputs.args }} $BRANCHES > clash-report.md
+          "$RUNNER_TEMP/clash" -repo . -base "origin/$BASE" -focus "refs/clash/pr-$SELF" -format markdown ${{ inputs.args }} $BRANCHES > clash-report.md
           code=$?
           set -e
           echo "exit=$code" >> "$GITHUB_OUTPUT"
@@ -106,6 +135,9 @@ runs:
             *) r=error; echo "::warning::Clash could not finish (exit $code); see the log above." ;;
           esac
           echo "result=$r" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -n "$SKIPPED" ]; then
+          printf '\n<sub>Not compared, because they come from forks: %s.</sub>\n' "$SKIPPED" >> clash-report.md
         fi
         cat clash-report.md >> "$GITHUB_STEP_SUMMARY"
 
