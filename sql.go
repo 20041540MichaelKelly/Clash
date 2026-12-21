@@ -13,8 +13,9 @@ import (
 
 // Migration is one forward migration file.
 type Migration struct {
-	ID  string `json:"id"`
-	SQL string `json:"sql"`
+	ID      string `json:"id"`
+	SQL     string `json:"sql"`
+	Dialect string `json:"dialect,omitempty"` // "mysql", or "" for SQLite/Postgres-style SQL
 }
 
 // FindMigrations returns migration sets keyed by their directory: Prisma
@@ -60,6 +61,11 @@ func FindMigrations(dir string) map[string][]Migration {
 		}
 		if len(migs) > 0 {
 			sort.Slice(migs, func(i, j int) bool { return migs[i].ID < migs[j].ID })
+			if d := migrationDialect(p, migs); d != "" {
+				for i := range migs {
+					migs[i].Dialect = d
+				}
+			}
 			sets[rel] = migs
 		}
 		return filepath.SkipDir
@@ -81,7 +87,7 @@ func (s SchemaState) Failed() bool { return s.FailedAt != "" }
 // ApplyMigrations runs migrations in order in a scratch SQLite database.
 func ApplyMigrations(workDir string, migs []Migration) (SchemaState, error) {
 	var st SchemaState
-	err := nodeJSON(workDir, "sql.mjs", map[string]any{"migrations": migs}, time.Minute, &st)
+	err := nodeJSON(workDir, "sql.mjs", map[string]any{"migrations": runnerMigrations(migs)}, time.Minute, &st)
 	return st, err
 }
 
@@ -142,7 +148,7 @@ func idList(ms []Migration) string {
 func (a *Analyzer) replay(workDir string, ms []Migration) SchemaState {
 	key := idList(ms)
 	for _, m := range ms {
-		key += "\x00" + m.SQL
+		key += "\x00" + m.Dialect + "\x00" + m.SQL
 	}
 	return a.schemas.get(key, func() SchemaState {
 		unlock := a.WS.Lock(workDir)
@@ -293,6 +299,7 @@ func judgeSchema(set string, b, l, r, m map[string]string) []Finding {
 // ---- Prisma ----
 
 type prismaModel struct {
+	file    string // set when the schema is a folder
 	table   string
 	fields  map[string]string // field → column
 	dupes   []string
@@ -373,13 +380,116 @@ func ParsePrismaSchema(src string) map[string]*prismaModel {
 	return models
 }
 
-func readPrisma(dir string) (string, map[string]*prismaModel) {
-	for _, p := range []string{"prisma/schema.prisma", "schema.prisma"} {
-		if b, err := os.ReadFile(filepath.Join(dir, p)); err == nil {
-			return p, ParsePrismaSchema(string(b))
+var (
+	prismaConfigSchema = regexp.MustCompile(`(?m)^\s*schema\s*:\s*(?:"([^"]+)"|'([^']+)'|path\.(?:join|resolve)\(([^)]*)\))`)
+	prismaConfigFiles  = []string{"prisma.config.ts", "prisma.config.mts", "prisma.config.js", "prisma.config.mjs", ".config/prisma.ts"}
+)
+
+// prismaSchemaPath tries prisma.config's schema, the default paths, then a nested prisma/schema folder.
+func prismaSchemaPath(dir string) string {
+	for _, c := range prismaConfigFiles {
+		b, err := os.ReadFile(filepath.Join(dir, c))
+		if err != nil {
+			continue
+		}
+		m := prismaConfigSchema.FindStringSubmatch(string(b))
+		if m == nil {
+			continue
+		}
+		p := m[1] + m[2]
+		if m[3] != "" {
+			var parts []string
+			for _, a := range strings.Split(m[3], ",") {
+				a = strings.TrimSpace(a)
+				if a == "__dirname" || a == "process.cwd()" {
+					continue
+				}
+				parts = append(parts, strings.Trim(a, `"'`+"`"))
+			}
+			p = filepath.Join(parts...)
+		}
+		if _, err := os.Stat(filepath.Join(dir, p)); err == nil {
+			return filepath.ToSlash(filepath.Clean(p))
 		}
 	}
-	return "", nil
+	for _, p := range []string{"prisma/schema.prisma", "schema.prisma", "prisma/schema"} {
+		if _, err := os.Stat(filepath.Join(dir, p)); err == nil {
+			return p
+		}
+	}
+	found := ""
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() || p == dir {
+			return nil
+		}
+		if tsSkipDirs[d.Name()] || strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		rel, _ := filepath.Rel(dir, p)
+		rel = filepath.ToSlash(rel)
+		if d.Name() == "schema" && filepath.Base(filepath.Dir(p)) == "prisma" {
+			found = rel
+			return filepath.SkipDir
+		}
+		if strings.Count(rel, "/") >= 3 {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	return found
+}
+
+// readPrisma parses a schema file, or every *.prisma file of a schema folder together.
+func readPrisma(dir string) (string, map[string]*prismaModel) {
+	p := prismaSchemaPath(dir)
+	if p == "" {
+		return "", nil
+	}
+	full := filepath.Join(dir, p)
+	info, err := os.Stat(full)
+	if err != nil {
+		return "", nil
+	}
+	if !info.IsDir() {
+		b, err := os.ReadFile(full)
+		if err != nil {
+			return "", nil
+		}
+		return p, ParsePrismaSchema(string(b))
+	}
+	var files []string
+	_ = filepath.WalkDir(full, func(f string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(f, ".prisma") {
+			files = append(files, f)
+		}
+		return nil
+	})
+	if len(files) == 0 {
+		return "", nil
+	}
+	sort.Strings(files)
+	var src strings.Builder
+	owner := map[string]string{}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		rel, _ := filepath.Rel(dir, f)
+		for _, m := range prismaBlock.FindAllStringSubmatch(string(b), -1) {
+			owner[m[2]] = filepath.ToSlash(rel)
+		}
+		src.Write(b)
+		src.WriteString("\n")
+	}
+	models := ParsePrismaSchema(src.String())
+	for name, m := range models {
+		m.file = owner[name]
+	}
+	return p, models
 }
 
 func lowerFirst(s string) string {
@@ -462,7 +572,11 @@ func prismaChecks(baseDir, leftDir, rightDir, mergeDir, left, right string, a *A
 		m := mModels[name]
 		for _, d := range m.dupes {
 			if (lModels[name] == nil || !contains(lModels[name].dupes, d)) && (rModels[name] == nil || !contains(rModels[name].dupes, d)) {
-				f := dbFinding("prisma-invalid", true, path, "`prisma generate` and `prisma migrate` will refuse the merged schema")
+				where := path
+				if m.file != "" {
+					where = m.file
+				}
+				f := dbFinding("prisma-invalid", true, where, "`prisma generate` and `prisma migrate` will refuse the merged schema")
 				f.Title = fmt.Sprintf("model %s defines field %q twice after merging", name, d)
 				out = append(out, f)
 			}
