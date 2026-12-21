@@ -96,6 +96,29 @@ lockfiles are resolved automatically and `package.json` is merged key by key,
 so dependency bumps on neighbouring lines no longer hide the code underneath.
 A full structured merge for source files is future work.
 
+## Related tools in 2026, and why this matters more now
+
+Coding agents open many pull requests at once. *AI Agent Pull Requests on
+GitHub* (arXiv 2607.04697, July 2026) measured textual conflicts in about
+20% of co-active pairs from the same agent and 42% from different agents.
+Several tools now compare open pull requests before they merge (checked
+December 2026):
+
+| Tool | How it decides | Runs the merged code |
+|---|---|---|
+| [pr-conflict-radar](https://github.com/nnemirovsky/pr-conflict-radar) | `git merge-tree` on every pair and on the predicted merge order; overlapping functions by syntax | no, by design |
+| [Merget](https://merget.ai/) | code graph across open PRs; plans a merge order | runs the project's CI on batches in its queue |
+| Lanekeeper | compares diffs as code; suggests a merge order | not documented |
+| **Clash** | builds, migrates, tests and probes the merge of each pair | yes, on every pair |
+
+**Decisions:** pr-conflict-radar merges each pair onto the current base
+branch, not onto the commit the two share. Clash now does too: without it,
+whatever `main` gained since one branch started was attributed to the other.
+Running the code is what separates Clash from the static tools, and also its
+main risk, so the GitHub Action no longer runs code from forks in a job that
+has a write token. Merge order across three or more PRs, which the others
+offer, is future work here.
+
 ## What's different about Clash
 
 - Runs in CI on **every pair of open pull requests**, not on one merge

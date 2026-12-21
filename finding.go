@@ -45,6 +45,10 @@ type Finding struct {
 	Total     int       `json:"totalInputs,omitempty"`
 }
 
+// kindBaseConflict marks a branch git can't merge into the base branch, with
+// or without the other branch of the pair.
+const kindBaseConflict = "base-conflict"
+
 // Witness is one input on which the merge misbehaves.
 type Witness struct {
 	Input string `json:"input"`
@@ -92,6 +96,7 @@ type PairReport struct {
 	Right        string    `json:"right"`
 	LeftTitle    string    `json:"leftTitle"`
 	RightTitle   string    `json:"rightTitle"`
+	WithBase     bool      `json:"withBase,omitempty"` // one side is the base branch itself
 	Status       Status    `json:"status"`
 	Findings     []Finding `json:"findings,omitempty"`
 	AutoResolved []string  `json:"autoResolved,omitempty"` // dependency files resolved to keep checking

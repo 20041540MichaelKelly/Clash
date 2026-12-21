@@ -4,7 +4,7 @@ Thanks for helping. Clash is a prototype, and the most valuable contributions ar
 
 - **False alarms or misses on real repos.** Open an issue with the two branches (or a minimal repro) and the report output.
 - **Parser edge cases** in `ts.go` (TypeScript syntax the lightweight parser gets wrong).
-- **New adapters:** Python, Java, Jest/Vitest test output, Postgres/MySQL replay in containers.
+- **New adapters:** Python, Java, Postgres/MySQL replay in containers.
 
 ## Development
 

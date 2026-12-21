@@ -318,16 +318,6 @@ func NodeTestFiles(dir string) []string {
 	return out
 }
 
-// NodeTests runs each test file with `node --test` and parses TAP output.
-func NodeTests(dir string) testResults {
-	res := testResults{}
-	for _, f := range NodeTestFiles(dir) {
-		out, _ := runNode(dir, 2*time.Minute, "--test", "--test-reporter=tap", f)
-		parseTAP(out, "node:"+f, res)
-	}
-	return res
-}
-
 func parseTAP(out, pkg string, res testResults) {
 	sc := bufio.NewScanner(strings.NewReader(out))
 	sc.Buffer(make([]byte, 1<<20), 1<<24)

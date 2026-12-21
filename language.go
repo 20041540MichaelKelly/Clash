@@ -19,8 +19,9 @@ type Language interface {
 	// Build returns load/compile errors keyed by the file that owns them, so
 	// an error can be attributed to code that exists on a branch or not.
 	Build(dir string) map[string]string
-	// Tests runs the test suite and reports each test's outcome.
-	Tests(dir string) testResults
+	// Tests runs the test suite and reports each test's outcome, and why any
+	// part of it could not run.
+	Tests(dir string) (testResults, []string)
 	// Probe prepares generated inputs for a function, or returns nil.
 	Probe(merged *Code, key string, cfg ProbeConfig) *ProbeSpec
 	// Run executes probes (all from one group) in a checkout.
@@ -127,7 +128,7 @@ func pathDir(file string) string {
 	return "."
 }
 
-func (goLang) Tests(dir string) testResults {
+func (goLang) Tests(dir string) (testResults, []string) {
 	cmd := exec.Command("go", "test", "-count=1", "-timeout=5m", "-json", "./...")
 	cmd.Dir = dir
 	cmd.Env = goEnv()
@@ -160,7 +161,7 @@ func (goLang) Tests(dir string) testResults {
 			res[k] = testOutcome{pass: false, output: o}
 		}
 	}
-	return res
+	return res, nil
 }
 
 func cleanTestOutput(s string) string {
@@ -193,9 +194,9 @@ func (goLang) Run(dir string, probes []*ProbeSpec) (map[string][]string, error) 
 
 type tsLang struct{}
 
-func (tsLang) Name() string                 { return "ts" }
-func (tsLang) Detect(dir string) bool       { return HasNode(dir) }
-func (tsLang) Tests(dir string) testResults { return NodeTests(dir) }
+func (tsLang) Name() string                             { return "ts" }
+func (tsLang) Detect(dir string) bool                   { return HasNode(dir) }
+func (tsLang) Tests(dir string) (testResults, []string) { return NodeTests(dir) }
 
 // Build type-checks with the checkout's own tsc, keyed "tsc:<file>", and
 // falls back to importing every module when there is no tsc.
