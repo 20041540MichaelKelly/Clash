@@ -225,13 +225,28 @@ type multiFlag []string
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
+// excluded reports whether a branch matches a glob. A trailing /* takes in
+// everything below it, because "dependabot/*" is meant to skip
+// "dependabot/npm_and_yarn/lodash-4.17.21" too.
+func excluded(pat, branch string) bool {
+	if ok, _ := path.Match(pat, branch); ok {
+		return true
+	}
+	parts, depth := strings.Split(branch, "/"), strings.Count(pat, "/")+1
+	if !strings.HasSuffix(pat, "/*") || len(parts) <= depth {
+		return false
+	}
+	ok, _ := path.Match(pat, strings.Join(parts[:depth], "/"))
+	return ok
+}
+
 // filterBranches drops branches matching any exclude glob (never the focus).
 func filterBranches(branches []string, excludes []string, focus string) []string {
 	var out []string
 	for _, b := range branches {
 		skip := false
 		for _, pat := range excludes {
-			if ok, _ := path.Match(pat, b); ok && b != focus {
+			if b != focus && excluded(pat, b) {
 				skip = true
 			}
 		}
